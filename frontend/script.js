@@ -1,5 +1,11 @@
 const API_BASE_URL = '';
-const defaultState = { patients: [], currentToken: 0, maxTokens: 50 };
+const defaultState = {
+  patients: [],
+  currentToken: 0,
+  maxTokens: 50,
+  registeredCount: 0,
+  waitingCount: 0
+};
 const LEGACY_QUEUE_KEY = 'legacy';
 const facilityCategories = ['General Hospitals', 'Dental Clinics', 'Eye Clinics', 'Pediatric/Children\'s Clinics', 'Orthopedics', 'Emergency Hospitals', 'Other Clinics'];
 const facilities = [
@@ -24,11 +30,123 @@ const facilities = [
   { name: 'Shree Clinic', category: 'Other Clinics', location: 'Mangalore–Mysore Highway, Sullia 574239', contact: '09449 373275', hours: 'Not verified; call to confirm.', sources: [{ label: 'Local listing', url: 'https://www.onefivenine.com/india/Listing/Locality/hospitals/Dakshin-Kannad/Sulya/Mangalore-_1a-Mysore-_1a-Bangalore-Highway-Dakshina-Ka' }] },
   { name: 'Krishna Clinic', category: 'Other Clinics', location: 'SH 88, Sullia 574239', contact: '08257 234256', hours: 'Not verified; call to confirm.', sources: [{ label: 'Local listing', url: 'https://www.onefivenine.com/india/Listing/Locality/hospitals/Dakshin-Kannad/Sulya/Mangalore-Mysore-Highway' }] }
 ];
+const fallbackQueueHospitals = [
+  { key: 'taluk-government-hospital', name: 'Taluk Government Hospital, Sullia', category: 'General Hospitals', departments: ['General Medicine', 'Eye Care', 'Skin / Dermatology', 'Dental Care', 'Pediatrics', 'Orthopedics', "Women's Health", 'ENT', 'Cardiology', 'General Surgery', 'Other / Not Listed'] },
+  { key: 'kvg-medical-college', name: 'K.V.G. Medical College & Hospital', category: 'General Hospitals', departments: ['General Medicine', 'Eye Care', 'Skin / Dermatology', 'Dental Care', 'Pediatrics', 'Orthopedics', "Women's Health", 'ENT', 'Cardiology', 'General Surgery', 'Other / Not Listed'] },
+  { key: 'jyothi-hospital', name: 'Jyothi Hospital, Sullia', category: 'General Hospitals', departments: ['General Medicine', 'Eye Care', 'Skin / Dermatology', 'Dental Care', 'Pediatrics', 'Orthopedics', "Women's Health", 'ENT', 'Cardiology', 'General Surgery', 'Other / Not Listed'] },
+  { key: 'svm-hospital', name: 'S.V.M. Hospital', category: 'General Hospitals', departments: ['General Medicine', 'Eye Care', 'Skin / Dermatology', 'Dental Care', 'Pediatrics', 'Orthopedics', "Women's Health", 'ENT', 'Cardiology', 'General Surgery', 'Other / Not Listed'] },
+  { key: 'kvg-dental-college', name: 'KVG Dental College & Hospital', category: 'Dental Clinics', departments: ['Dental Care', 'Other / Not Listed'] },
+  { key: 'kvg-implant-centre', name: 'KVG Implant Centre', category: 'Dental Clinics', departments: ['Dental Care', 'Other / Not Listed'] },
+  { key: 'soonthodu-dental-care', name: 'Soonthodu Dental Care', category: 'Dental Clinics', departments: ['Dental Care', 'Other / Not Listed'] },
+  { key: 'shilpas-dental-care', name: 'Shilpa’s Dental Care', category: 'Dental Clinics', departments: ['Dental Care', 'Other / Not Listed'] },
+  { key: 'siri-dental-clinic', name: 'Siri Dental Clinic', category: 'Dental Clinics', departments: ['Dental Care', 'Other / Not Listed'] },
+  { key: 'prasad-netralaya', name: 'Prasad Netralaya – Sullia', category: 'Eye Clinics', departments: ['Eye Care', 'Other / Not Listed'] },
+  { key: 'maithri-pediatric-clinic', name: 'Maithri Pediatric Clinic', category: "Pediatric/Children's Clinics", departments: ['Pediatrics', 'Other / Not Listed'] },
+  { key: 'kvg-ayurveda-hospital', name: 'KVG Ayurveda Medical College & Hospital', category: 'Other Clinics', departments: ['Ayurveda', 'General Medicine', 'Other / Not Listed'] },
+  { key: 'shree-clinic', name: 'Shree Clinic', category: 'Other Clinics', departments: ['General Medicine', 'Skin / Dermatology', 'Other / Not Listed'] },
+  { key: 'krishna-clinic', name: 'Krishna Clinic', category: 'Other Clinics', departments: ['General Medicine', 'Skin / Dermatology', 'Other / Not Listed'] }
+];
 let state = { ...defaultState, patients: [] };
 let queueReady = false;
 let registrationPending = false;
 let queueHospitals = [];
 let activeQueueKey = LEGACY_QUEUE_KEY;
+let adminUser = null;
+let localAdminMode = false;
+
+function isLocalDevelopmentHost() {
+  return ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
+}
+
+async function initializeAdminAuth() {
+  const message = document.getElementById('adminAuthMessage');
+  try {
+    const mode = await apiRequest('/api/auth/mode');
+    if (!mode.authenticationRequired && isLocalDevelopmentHost()) {
+      localAdminMode = true;
+      adminUser = { email: 'Local development' };
+      document.getElementById('adminSignIn').classList.add('hidden');
+      document.getElementById('adminSignedIn').classList.remove('hidden');
+      document.getElementById('adminDashboard').classList.remove('hidden');
+      document.getElementById('adminEmailLabel').textContent = 'Local development (authentication disabled)';
+      document.getElementById('adminLogoutButton').classList.add('hidden');
+      message.textContent = 'Local-only mode. Admin actions are not authenticated; never expose this server to the internet.';
+      await refreshQueue(activeQueueKey);
+      return;
+    }
+
+    const session = await apiRequest('/api/auth/session');
+    showAdminDashboard(session.user);
+    await refreshQueue(activeQueueKey);
+    await refreshSupportInbox();
+  } catch (error) {
+    if (error.status === 401) {
+      showAdminSignIn('');
+    } else {
+      console.error('Administrator session could not be loaded:', error);
+      showAdminSignIn('Administrator sign-in is temporarily unavailable.');
+    }
+  }
+}
+
+function showAdminSignIn(message = '') {
+  adminUser = null;
+  localAdminMode = false;
+  document.getElementById('adminSignIn').classList.remove('hidden');
+  document.getElementById('adminSignedIn').classList.add('hidden');
+  document.getElementById('adminDashboard').classList.add('hidden');
+  document.getElementById('adminAuthMessage').textContent = message;
+  state.patients = [];
+  document.getElementById('patientTableBody').innerHTML = '<tr><td colspan="5" class="table-empty">Sign in to load queue details.</td></tr>';
+  document.getElementById('supportTableBody').innerHTML = '<tr><td colspan="5" class="table-empty">Sign in to load support requests.</td></tr>';
+  updateOverview();
+}
+
+function showAdminDashboard(user) {
+  adminUser = user;
+  document.getElementById('adminSignIn').classList.add('hidden');
+  document.getElementById('adminSignedIn').classList.remove('hidden');
+  document.getElementById('adminDashboard').classList.remove('hidden');
+  document.getElementById('adminEmailLabel').textContent = user.email || 'Administrator';
+  document.getElementById('adminAuthMessage').textContent = '';
+}
+
+async function handleAdminLogin(event) {
+  event.preventDefault();
+  const form = event.target;
+  const submitButton = form.querySelector('button[type="submit"]');
+  submitButton.disabled = true;
+  document.getElementById('adminAuthMessage').textContent = 'Signing in…';
+  try {
+    const result = await apiRequest('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: document.getElementById('adminEmail').value.trim(),
+        password: document.getElementById('adminPassword').value
+      })
+    });
+    document.getElementById('adminPassword').value = '';
+    showAdminDashboard(result.user);
+    await refreshQueue(activeQueueKey);
+    await refreshSupportInbox();
+  } catch (error) {
+    console.error('Administrator sign-in failed:', error);
+    document.getElementById('adminAuthMessage').textContent = error.message;
+  } finally {
+    submitButton.disabled = false;
+    document.getElementById('adminPassword').value = '';
+  }
+}
+
+async function handleAdminLogout() {
+  if (localAdminMode) {
+    showAdminSignIn('Local demo mode does not have a sign-in session.');
+    return;
+  }
+  await apiRequest('/api/auth/logout', { method: 'POST' });
+  showAdminSignIn('You have signed out.');
+}
 
 function getQueueHospital(key = activeQueueKey) {
   return queueHospitals.find((hospital) => hospital.key === key);
@@ -42,7 +160,8 @@ function queueUrl(path, hospitalKey = activeQueueKey) {
 async function apiRequest(path, options) {
   let response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, options);
+    const headers = new Headers(options?.headers || {});
+    response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers, credentials: 'same-origin' });
   } catch (error) {
     throw new Error('Cannot connect to the backend. Make sure the website server is running.', { cause: error });
   }
@@ -58,7 +177,12 @@ async function apiRequest(path, options) {
     throw new Error('The backend returned an invalid response.');
   }
   if (!response.ok || !result.success) {
-    throw new Error(result.message || 'The request could not be completed.');
+    if (response.status === 401 && adminUser && !localAdminMode) {
+      showAdminSignIn('Your administrator session has expired. Please sign in again.');
+    }
+    const error = new Error(result.message || 'The request could not be completed.');
+    error.status = response.status;
+    throw error;
   }
 
   return result;
@@ -74,11 +198,11 @@ function getWaitingPatients() {
 }
 
 function getAverageWait() {
-  return getWaitingPatients().length * 10;
+  return state.waitingCount * 10;
 }
 
 function getRemainingTokens() {
-  return Math.max(0, state.maxTokens - state.patients.length);
+  return Math.max(0, state.maxTokens - state.registeredCount);
 }
 
 function showView(viewId, targetId) {
@@ -92,16 +216,16 @@ function showView(viewId, targetId) {
 }
 
 function updateOverview() {
-  const waiting = getWaitingPatients().length;
+  const waiting = state.waitingCount;
   const current = formatToken(state.currentToken);
   const activeHospital = getQueueHospital();
   const registrationHospital = document.getElementById('registrationHospital');
   document.getElementById('homeCurrentToken').textContent = current;
   document.getElementById('homeQueueHospital').textContent = activeHospital?.name || 'Legacy / unassigned';
   document.getElementById('homeWaitingCount').textContent = waiting;
-  document.getElementById('homeRegisteredCount').textContent = state.patients.length;
+  document.getElementById('homeRegisteredCount').textContent = state.registeredCount;
   document.getElementById('homeAvgWait').textContent = `${getAverageWait()} min`;
-  document.getElementById('adminTotal').textContent = state.patients.length;
+  document.getElementById('adminTotal').textContent = state.registeredCount;
   document.getElementById('adminCurrent').textContent = current;
   document.getElementById('adminWaiting').textContent = waiting;
   document.getElementById('adminWait').textContent = `${getAverageWait()} min`;
@@ -110,7 +234,7 @@ function updateOverview() {
   document.getElementById('currentPatientCount').textContent = hasRegistrationHospital ? state.patients.length : '--';
   document.getElementById('maxTokenCount').textContent = hasRegistrationHospital ? state.maxTokens : '--';
   document.getElementById('remainingTokenCount').textContent = hasRegistrationHospital ? getRemainingTokens() : '--';
-  document.getElementById('adminRegisteredCount').textContent = state.patients.length;
+  document.getElementById('adminRegisteredCount').textContent = state.registeredCount;
   document.getElementById('adminMaxTokenCount').textContent = state.maxTokens;
   document.getElementById('adminRemainingTokenCount').textContent = getRemainingTokens();
   const limitInput = document.getElementById('maxTokenInput');
@@ -224,6 +348,8 @@ async function handleRegistration(event) {
 
     state.patients.push(patient);
     state.maxTokens = registration.maxTokens;
+    state.registeredCount = registration.registeredCount;
+    state.waitingCount += 1;
     updateOverview();
     result.innerHTML = `
       <span class="success-message">Registration successful!</span>
@@ -231,6 +357,8 @@ async function handleRegistration(event) {
       <p>Queue: ${escapeHtml(registration.token.hospitalName)} · Department: ${escapeHtml(patientData.department)}. Keep this token and hospital name to check your status.</p>
     `;
     result.classList.remove('hidden');
+    document.getElementById('statusHospital').value = hospitalKey;
+    document.getElementById('statusToken').value = String(token);
     form.reset();
     hospitalSelect.value = hospitalKey;
     updateRegistrationDepartments();
@@ -309,6 +437,14 @@ async function handleSupportSubmission(event) {
     nameInput.setCustomValidity('');
     phoneInput.setCustomValidity('');
     updateSupportOtherField();
+    if (adminUser) {
+      try {
+        await refreshSupportInbox();
+      } catch (error) {
+        console.error('Support request was saved, but the inbox could not be refreshed:', error);
+        document.getElementById('adminAuthMessage').textContent = 'The request was saved, but the staff inbox refresh failed.';
+      }
+    }
   } catch (error) {
     console.error('Support request error:', error);
     result.textContent = error.message;
@@ -349,7 +485,7 @@ async function handleStatusLookup(event) {
     const isServed = token.status.toLowerCase() === 'served';
     result.innerHTML = `
       <div class="status-head">
-        <h3>${escapeHtml(token.patient_name)}</h3>
+        <h3>Token ${escapeHtml(formatToken(token.token_number))}</h3>
         <span class="status-pill">${isServed ? 'Served' : 'Waiting'}</span>
       </div>
       <div class="status-grid">
@@ -443,49 +579,72 @@ async function resetQueue() {
 }
 
 async function refreshQueue(hospitalKey = activeQueueKey) {
-  const [tokensResult, queueResult] = await Promise.all([
-    apiRequest(queueUrl('/api/tokens', hospitalKey)),
-    apiRequest(queueUrl('/api/queue', hospitalKey))
-  ]);
+  const queueResult = await apiRequest(queueUrl('/api/queue', hospitalKey));
   if (hospitalKey !== activeQueueKey) {
     return state;
   }
-  if (!Array.isArray(tokensResult.tokens)) {
-    throw new Error('The backend returned an invalid token list.');
-  }
-
-  state.patients = tokensResult.tokens.map((token) => {
-    const tokenNumber = Number.parseInt(String(token.token_number).replace(/\D/g, ''), 10);
-    const status = String(token.status || '');
-    if (!Number.isInteger(tokenNumber) || tokenNumber < 1 || !['waiting', 'served'].includes(status.toLowerCase())) {
-      throw new Error(`The backend returned invalid queue data for token ${token.token_number}.`);
-    }
-
-    return {
-      id: token.patient_id,
-      tokenId: token.id,
-      token: tokenNumber,
-      name: token.patient_name,
-      age: token.age,
-      gender: token.gender,
-      phone: token.phone,
-      problem: token.health_problem,
-      department: token.department,
-      hospitalKey: token.hospital_key || LEGACY_QUEUE_KEY,
-      hospitalName: getQueueHospital(token.hospital_key || LEGACY_QUEUE_KEY)?.name || 'Legacy / unassigned registrations',
-      registeredAt: token.created_at,
-      status: status[0].toUpperCase() + status.slice(1).toLowerCase()
-    };
-  }).sort((first, second) => first.token - second.token);
-
   state.currentToken = Number(queueResult.queue.current_token);
   state.maxTokens = Number(queueResult.queue.max_tokens);
-  if (!Number.isInteger(state.currentToken) || !Number.isInteger(state.maxTokens)) {
+  state.registeredCount = Number(queueResult.queue.registered_count);
+  state.waitingCount = Number(queueResult.queue.waiting_count);
+  if (![state.currentToken, state.maxTokens, state.registeredCount, state.waitingCount].every(Number.isInteger)) {
     throw new Error('The backend returned invalid queue settings.');
+  }
+  if (adminUser) {
+    const tokensResult = await apiRequest(queueUrl('/api/tokens', hospitalKey));
+    if (!Array.isArray(tokensResult.tokens)) {
+      throw new Error('The backend returned an invalid token list.');
+    }
+    state.patients = tokensResult.tokens.map((token) => {
+      const tokenNumber = Number.parseInt(String(token.token_number).replace(/\D/g, ''), 10);
+      const status = String(token.status || '');
+      if (!Number.isInteger(tokenNumber) || tokenNumber < 1 || !['waiting', 'served'].includes(status.toLowerCase())) {
+        throw new Error(`The backend returned invalid queue data for token ${token.token_number}.`);
+      }
+
+      return {
+        id: token.patient_id,
+        tokenId: token.id,
+        token: tokenNumber,
+        name: token.patient_name,
+        age: token.age,
+        gender: token.gender,
+        phone: token.phone,
+        problem: token.health_problem,
+        department: token.department,
+        hospitalKey: token.hospital_key || LEGACY_QUEUE_KEY,
+        hospitalName: getQueueHospital(token.hospital_key || LEGACY_QUEUE_KEY)?.name || 'Legacy / unassigned registrations',
+        registeredAt: token.created_at,
+        status: status[0].toUpperCase() + status.slice(1).toLowerCase()
+      };
+    }).sort((first, second) => first.token - second.token);
+  } else {
+    state.patients = [];
   }
   queueReady = true;
   updateOverview();
   return state;
+}
+
+async function refreshSupportInbox() {
+  const result = await apiRequest('/api/support');
+  if (!Array.isArray(result.requests)) {
+    throw new Error('The backend returned an invalid support-request list.');
+  }
+  const tableBody = document.getElementById('supportTableBody');
+  if (!result.requests.length) {
+    tableBody.innerHTML = '<tr><td colspan="5" class="table-empty">No support requests have been received.</td></tr>';
+    return;
+  }
+  tableBody.innerHTML = result.requests.map((request) => `
+    <tr>
+      <td>${escapeHtml(new Date(request.created_at).toLocaleString())}</td>
+      <td>${escapeHtml(request.name)}</td>
+      <td>${escapeHtml(request.phone)}</td>
+      <td>${escapeHtml(request.issue_type)}</td>
+      <td>${escapeHtml(request.message)}</td>
+    </tr>
+  `).join('');
 }
 
 async function initializeQueue() {
@@ -526,6 +685,34 @@ async function initializeQueue() {
     message.classList.remove('error');
   } catch (error) {
     console.error('Queue initialization error:', error);
+    queueHospitals = fallbackQueueHospitals;
+    const registrationSelect = document.getElementById('registrationHospital');
+    const statusSelect = document.getElementById('statusHospital');
+    const adminSelect = document.getElementById('adminHospital');
+    [registrationSelect, statusSelect, adminSelect].forEach((select) => {
+      select.replaceChildren();
+      const groups = new Map();
+      fallbackQueueHospitals.forEach((hospital) => {
+        if (!groups.has(hospital.category)) {
+          const group = document.createElement('optgroup');
+          group.label = hospital.category;
+          groups.set(hospital.category, group);
+          select.append(group);
+        }
+        const option = document.createElement('option');
+        option.value = hospital.key;
+        option.textContent = hospital.name;
+        groups.get(hospital.category).append(option);
+      });
+      if (select === registrationSelect) {
+        select.prepend(new Option('Choose a hospital', ''));
+        select.value = '';
+      } else {
+        select.prepend(new Option('Legacy / unassigned registrations', LEGACY_QUEUE_KEY));
+        select.value = LEGACY_QUEUE_KEY;
+      }
+    });
+    updateRegistrationDepartments();
     queueReady = false;
     updateOverview();
     message.textContent = error.message;
@@ -567,6 +754,18 @@ async function selectActiveQueue(hospitalKey) {
 
 document.querySelectorAll('[data-view]').forEach((button) => button.addEventListener('click', () => showView(button.dataset.view, button.dataset.target)));
 document.getElementById('registrationForm').addEventListener('submit', handleRegistration);
+document.getElementById('adminLoginForm').addEventListener('submit', handleAdminLogin);
+document.getElementById('adminLogoutButton').addEventListener('click', () => {
+  handleAdminLogout().catch((error) => {
+    console.error('Administrator sign-out failed:', error);
+    document.getElementById('adminAuthMessage').textContent = 'Could not sign out. Please try again.';
+  });
+});
+document.getElementById('refreshSupportButton').addEventListener('click', () => {
+  refreshSupportInbox().catch((error) => {
+    document.getElementById('adminAuthMessage').textContent = error.message;
+  });
+});
 document.getElementById('registrationHospital').addEventListener('change', (event) => {
   updateRegistrationDepartments();
   const hospitalKey = event.target.value;
@@ -622,6 +821,7 @@ updateSupportOtherField();
 updateRegistrationDepartments();
 document.getElementById('todayDate').textContent = new Intl.DateTimeFormat('en', { day: 'numeric', month: 'short', year: 'numeric' }).format(new Date());
 updateOverview();
+initializeAdminAuth();
 initializeQueue();
 window.setInterval(() => {
   refreshQueue(activeQueueKey).catch((error) => {

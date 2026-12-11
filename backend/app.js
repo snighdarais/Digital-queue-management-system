@@ -1,6 +1,15 @@
 const express = require("express");
 const path = require("path");
-const { db } = require("./database");
+const cookieParser = require("cookie-parser");
+const { db, usePostgres } = require("./database");
+const {
+    getSessionCookieOptions,
+    isProtectedRuntime,
+    requireAdmin,
+    requireSameOrigin,
+    sessionCookieName,
+    signInWithPassword
+} = require("./auth");
 
 const app = express();
 const genderOptions = new Set(["Female", "Male", "Other", "Prefer not to say"]);
@@ -52,6 +61,12 @@ const hospitalKeys = new Set(queueHospitals.map((hospital) => hospital.key));
 let databaseQueue = Promise.resolve();
 
 app.use(express.json({ limit: "16kb" }));
+app.use(cookieParser());
+app.use("/api", (req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    next();
+});
+app.use(requireSameOrigin);
 
 function dbGet(sql, parameters = []) {
     return new Promise((resolve, reject) => {
@@ -149,6 +164,51 @@ app.get("/api/queue/hospitals", (req, res) => {
     res.json({ success: true, hospitals: queueHospitals });
 });
 
+app.get("/api/auth/mode", (req, res) => {
+    res.json({ success: true, authenticationRequired: isProtectedRuntime() });
+});
+
+app.post("/api/auth/login", async (req, res) => {
+    if (!isProtectedRuntime()) {
+        return res.status(404).json({ success: false, message: "Hosted administrator sign-in is not enabled in local demo mode." });
+    }
+
+    const email = typeof req.body?.email === "string" ? req.body.email.trim() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    if (!email || email.length > 254 || !password || password.length > 256) {
+        return res.status(400).json({ success: false, message: "Enter a valid email address and password." });
+    }
+
+    try {
+        const session = await signInWithPassword(email, password);
+        res.cookie(sessionCookieName, session.sessionCookie, getSessionCookieOptions());
+        return res.json({ success: true, user: { email: session.email } });
+    } catch (error) {
+        if ([401, 403, 429].includes(error.status)) {
+            return res.status(error.status).json({ success: false, message: error.message });
+        }
+        console.error("Firebase administrator sign-in failed:", error.message);
+        return res.status(503).json({ success: false, message: "Administrator sign-in is temporarily unavailable." });
+    }
+});
+
+app.get("/api/auth/session", requireAdmin, (req, res) => {
+    if (!req.admin) {
+        return res.status(401).json({ success: false, message: "Administrator sign-in is required." });
+    }
+    res.json({ success: true, user: req.admin });
+});
+
+app.post("/api/auth/logout", (req, res) => {
+    res.clearCookie(sessionCookieName, {
+        httpOnly: true,
+        secure: isProtectedRuntime(),
+        sameSite: "strict",
+        path: "/"
+    });
+    res.json({ success: true });
+});
+
 app.post("/api/registrations", (req, res) => {
     const body = req.body || {};
     const name = typeof body.patientName === "string" ? body.patientName.trim() : "";
@@ -192,17 +252,23 @@ app.post("/api/registrations", (req, res) => {
                         (SELECT COALESCE(MAX(${tokenNumberSql("token_number")}), 0) FROM tokens
                          WHERE COALESCE(hospital_key, 'legacy') = ?) AS last_token
                  FROM hospital_queue_settings
-                 WHERE hospital_key = ?`,
+                 WHERE hospital_key = ?${usePostgres ? " FOR UPDATE" : ""}`,
                 [hospitalKey, hospitalKey, hospitalKey]
             );
             if (!settings) {
                 throw new Error("Queue settings are missing.");
             }
-            if (settings.registered_count >= settings.max_tokens) {
+            const registeredCount = Number(settings.registered_count);
+            const maxTokens = Number(settings.max_tokens);
+            const lastToken = Number(settings.last_token);
+            if (![registeredCount, maxTokens, lastToken].every(Number.isFinite)) {
+                throw new Error("Queue settings contain invalid numeric values.");
+            }
+            if (registeredCount >= maxTokens) {
                 throw requestError(409, "Today's queue is full. Please try again later.");
             }
 
-            const tokenNumber = String(settings.last_token + 1);
+            const tokenNumber = String(lastToken + 1);
             const patient = await dbRun(
                 `INSERT INTO patients
                     (patient_name, age, gender, phone, health_problem, department, hospital_key)
@@ -217,8 +283,8 @@ app.post("/api/registrations", (req, res) => {
 
             return {
                 patientId: patient.lastID,
-                registeredCount: settings.registered_count + 1,
-                maxTokens: settings.max_tokens,
+                registeredCount: registeredCount + 1,
+                maxTokens,
                 token: {
                     id: token.lastID,
                     tokenNumber,
@@ -238,7 +304,7 @@ app.post("/api/registrations", (req, res) => {
     }, "Failed to register patient.");
 });
 
-app.get("/api/patients", (req, res) => {
+app.get("/api/patients", requireAdmin, (req, res) => {
     handleDatabaseOperation(res, async () => {
         const patients = await dbAll("SELECT * FROM patients ORDER BY id DESC");
         res.json({ success: true, patients });
@@ -272,7 +338,7 @@ app.get("/api/queue", (req, res) => {
     }, "Failed to retrieve queue settings.");
 });
 
-app.put("/api/queue/limit", (req, res) => {
+app.put("/api/queue/limit", requireAdmin, (req, res) => {
     const maxTokens = Number(req.body?.maxTokens);
     let hospitalKey;
     try {
@@ -289,6 +355,12 @@ app.put("/api/queue/limit", (req, res) => {
 
     handleDatabaseOperation(res, async () => {
         await withTransaction(async () => {
+            if (usePostgres) {
+                await dbGet(
+                    "SELECT hospital_key FROM hospital_queue_settings WHERE hospital_key = ? FOR UPDATE",
+                    [hospitalKey]
+                );
+            }
             const { registered_count: registeredCount } = await dbGet(
                 "SELECT COUNT(*) AS registered_count FROM tokens WHERE COALESCE(hospital_key, 'legacy') = ?",
                 [hospitalKey]
@@ -305,7 +377,7 @@ app.put("/api/queue/limit", (req, res) => {
     }, "Failed to update queue settings.");
 });
 
-app.get("/api/tokens", (req, res) => {
+app.get("/api/tokens", requireAdmin, (req, res) => {
     let hospitalKey;
     try {
         hospitalKey = getHospitalKey(req.query.hospitalKey);
@@ -356,7 +428,6 @@ app.get("/api/tokens/:tokenNumber", (req, res) => {
         const token = await dbGet(
             `SELECT tokens.id,
                     tokens.token_number,
-                    patients.patient_name,
                     tokens.department,
                     tokens.status,
                     tokens.created_at,
@@ -380,7 +451,7 @@ app.get("/api/tokens/:tokenNumber", (req, res) => {
     }, "Failed to retrieve token.");
 });
 
-app.put("/api/tokens/:id/status", (req, res) => {
+app.put("/api/tokens/:id/status", requireAdmin, (req, res) => {
     const tokenId = req.params.id;
     const { status } = req.body || {};
     if (!/^[1-9][0-9]*$/.test(tokenId) || !["Waiting", "Served"].includes(status)) {
@@ -399,7 +470,7 @@ app.put("/api/tokens/:id/status", (req, res) => {
     }, "Failed to update token status.");
 });
 
-app.delete("/api/queue", (req, res) => {
+app.delete("/api/queue", requireAdmin, (req, res) => {
     let hospitalKey;
     try {
         hospitalKey = getHospitalKey(req.query.hospitalKey);
@@ -408,6 +479,12 @@ app.delete("/api/queue", (req, res) => {
     }
     handleDatabaseOperation(res, async () => {
         await withTransaction(async () => {
+            if (usePostgres) {
+                await dbGet(
+                    "SELECT hospital_key FROM hospital_queue_settings WHERE hospital_key = ? FOR UPDATE",
+                    [hospitalKey]
+                );
+            }
             await dbRun("DELETE FROM tokens WHERE COALESCE(hospital_key, 'legacy') = ?", [hospitalKey]);
             await dbRun("DELETE FROM patients WHERE COALESCE(hospital_key, 'legacy') = ?", [hospitalKey]);
             await dbRun("UPDATE hospital_queue_settings SET max_tokens = 50 WHERE hospital_key = ?", [hospitalKey]);
@@ -455,7 +532,19 @@ app.post("/api/support", (req, res) => {
     }, "Failed to submit support request.");
 });
 
-app.post("/api/emergency", (req, res) => {
+app.get("/api/support", requireAdmin, (req, res) => {
+    handleDatabaseOperation(res, async () => {
+        const requests = await dbAll(
+            `SELECT id, name, phone, issue_type, message, created_at
+             FROM support_requests
+             ORDER BY created_at DESC, id DESC
+             LIMIT 100`
+        );
+        res.json({ success: true, requests });
+    }, "Failed to retrieve support requests.");
+});
+
+app.post("/api/emergency", requireAdmin, (req, res) => {
     const body = req.body || {};
     const name = typeof body.patientName === "string" ? body.patientName.trim() : "";
     const phone = typeof body.phone === "string" ? body.phone.trim() : "";

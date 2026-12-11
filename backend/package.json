@@ -5,14 +5,18 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test && node --check app.js && node --check server.js && node --check database.js && node --check ../frontend/script.js"
+    "test": "node --test && node --check app.js && node --check auth.js && node --check server.js && node --check database.js && node --check scripts/set-admin-claim.js && node --check ../frontend/script.js && node --check ../frontend/firebase-config.js",
+    "set-admin-claim": "node scripts/set-admin-claim.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "cookie-parser": "^1.4.7",
     "express": "^5.2.1",
+    "firebase-admin": "^14.5.1",
+    "pg": "^8.23.1",
     "sqlite3": "^6.0.1"
   }
 }

@@ -47,7 +47,7 @@ test("website API validates and serializes queue operations", async (t) => {
     const backendDirectory = __dirname;
     const child = spawn(process.execPath, ["server.js"], {
         cwd: backendDirectory,
-        env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", QUEUE_DB_PATH: databasePath },
+        env: { ...process.env, NODE_ENV: "test", PORT: String(port), HOST: "127.0.0.1", QUEUE_DB_PATH: databasePath },
         stdio: ["ignore", "pipe", "pipe"]
     });
     let output = "";
@@ -115,6 +115,17 @@ test("website API validates and serializes queue operations", async (t) => {
             })
         });
     }
+
+    const authMode = await request("/api/auth/mode");
+    assert.equal(authMode.response.status, 200);
+    assert.equal(authMode.body.authenticationRequired, false);
+    const localLogin = await request("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "admin@example.test", password: "not-a-real-password" })
+    });
+    assert.equal(localLogin.response.status, 404);
+    assert.equal(localLogin.body.success, false);
 
     const homeResponse = await fetch(baseUrl);
     assert.equal(homeResponse.status, 200);
@@ -195,6 +206,11 @@ test("website API validates and serializes queue operations", async (t) => {
         })
     });
     assert.equal(support.response.status, 201);
+    const supportInbox = await request("/api/support");
+    assert.equal(supportInbox.response.status, 200);
+    assert.equal(supportInbox.body.requests.length, 1);
+    assert.equal(supportInbox.body.requests[0].name, "Support User");
+
     const invalidSupport = await request("/api/support", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -206,6 +222,23 @@ test("website API validates and serializes queue operations", async (t) => {
         })
     });
     assert.equal(invalidSupport.response.status, 400);
+
+    const patientList = await request("/api/patients");
+    assert.equal(patientList.response.status, 200);
+    assert.equal(patientList.body.patients.some((patient) => patient.patient_name === "Patient One"), true);
+
+    const emergency = await request("/api/emergency", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            patientName: "Emergency User",
+            phone: "1234567899",
+            emergencyType: "Test only",
+            message: "Synthetic test data."
+        })
+    });
+    assert.equal(emergency.response.status, 201);
+    assert.match(emergency.body.message, /cannot dispatch help/);
 
     const hospitals = await request("/api/hospitals");
     assert.equal(hospitals.response.status, 200);
@@ -308,8 +341,12 @@ test("website API validates and serializes queue operations", async (t) => {
     const jyothiQueue = await request("/api/queue?hospitalKey=jyothi-hospital");
     assert.equal(kvgQueue.body.queue.registered_count, 1);
     assert.equal(jyothiQueue.body.queue.registered_count, 1);
-    assert.equal((await request("/api/tokens/1?hospitalKey=kvg-medical-college")).body.token.patient_name, "KVG Patient");
-    assert.equal((await request("/api/tokens/1?hospitalKey=jyothi-hospital")).body.token.patient_name, "Jyothi Patient");
+    const publicKvgToken = (await request("/api/tokens/1?hospitalKey=kvg-medical-college")).body.token;
+    const publicJyothiToken = (await request("/api/tokens/1?hospitalKey=jyothi-hospital")).body.token;
+    assert.equal(publicKvgToken.status, "Waiting");
+    assert.equal(publicJyothiToken.status, "Waiting");
+    assert.equal(Object.hasOwn(publicKvgToken, "patient_name"), false);
+    assert.equal(Object.hasOwn(publicJyothiToken, "patient_name"), false);
 
     const hospitalLimit = await request("/api/queue/limit", {
         method: "PUT",
@@ -393,7 +430,7 @@ test("schema migration keeps existing registrations in the legacy queue", async 
 
     const child = spawn(process.execPath, ["server.js"], {
         cwd: __dirname,
-        env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", QUEUE_DB_PATH: databasePath },
+        env: { ...process.env, NODE_ENV: "test", PORT: String(port), HOST: "127.0.0.1", QUEUE_DB_PATH: databasePath },
         stdio: ["ignore", "pipe", "pipe"]
     });
     let output = "";

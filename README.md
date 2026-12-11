@@ -9,12 +9,16 @@ A small health-camp queue application with an HTML/CSS/JavaScript frontend, an E
 - `frontend/script.js` - registration, queue status, queue controls and support-request logic.
 - `backend/app.js` - API routes and static hosting for the frontend.
 - `backend/server.js` - server startup and graceful shutdown.
-- `backend/database.js` - SQLite connection and schema initialization.
+- `backend/database.js` - local SQLite or hosted PostgreSQL connection and schema initialization.
+- `backend/auth.js` - Firebase ID-token verification for staff-only API operations.
 - `database/database.sql` - database schema.
+- `database/postgres.sql` - PostgreSQL schema used for hosted deployments.
 - `backend/server.test.js` - automated API integration tests.
 - `database/queue_management.db` - local database created and updated when the server runs.
 
 ## How to run in VS Code
+
+The [project documentation index](docs/README.md) links to the user guide, project overview, technical design, testing guide, and production-readiness checklist.
 
 1. Install [Node.js](https://nodejs.org/) (version 20.17 or later).
 2. Open a terminal in the project folder and install the backend dependencies:
@@ -31,15 +35,26 @@ A small health-camp queue application with an HTML/CSS/JavaScript frontend, an E
 
 4. Open <http://localhost:5000> in your browser. Keep the terminal open while using the website.
 
-The server initializes the SQLite schema automatically. The frontend is served by the same server as the API; opening `frontend/index.html` directly with a `file://` URL will not connect to the API.
+The server initializes the SQLite schema automatically. The frontend is served by the same server as the API; opening `frontend/index.html` directly with a `file://` URL will not connect to the API. On `localhost`, the Admin screen is available for local demonstration without sign-in. This local-only mode is not safe to expose to a network.
 
-The server binds to `127.0.0.1` by default so the demo is reachable only from this computer. This project does not implement user accounts, admin authorization, or encrypted patient-data storage; Admin controls are not password-protected. Use test data only, do not expose it to a network, and do not use it for real patient records.
+The server binds to `127.0.0.1` by default. Hosted deployments use Firebase Authentication through a backend sign-in endpoint and an HttpOnly session cookie; staff access requires the Firebase custom claim `admin: true`. No Firebase API key or ID token is sent from browser code. Public token lookup returns queue status without patient names; patient lists, token lists, queue changes, support inbox and emergency-request API access require administrator authorization in production.
+
+Local development uses SQLite. Production is configured to use PostgreSQL through `DATABASE_URL`; Cloud Run should connect to Cloud SQL using a Secret Manager value. The local SQLite database is excluded from Docker builds and Firebase Hosting.
 
 Run the automated API and syntax checks with:
 
 ```powershell
 npm --prefix backend test
 ```
+
+## Hosting preparation
+
+- Firebase Hosting serves `frontend/` and routes `/api/**` to the Cloud Run service `queuecare-api` in `asia-south1`; update the service name or region in `firebase.json` if yours differs.
+- Configure Cloud Run with `FIREBASE_PROJECT_ID`, `PUBLIC_ORIGIN` (the exact HTTPS Hosting origin), and a Cloud SQL connection. Keep both `DATABASE_URL` and `FIREBASE_WEB_API_KEY` in Secret Manager; do not put real values in the repository or frontend.
+- The backend signs staff in with Firebase Authentication, verifies the `admin: true` claim, and sets a Secure, HttpOnly session cookie. The Cloud Run service account uses Application Default Credentials to verify Firebase sessions.
+- Create staff accounts in Firebase Authentication and assign the `admin: true` claim using `npm --prefix backend run set-admin-claim -- FIREBASE_AUTH_UID` with authorized Google Application Default Credentials.
+
+These are preparation instructions, not a deployment. A real release still requires project-specific setup, privacy/security review, database migration planning, and explicit approval. Do not use real patient data until those steps are complete.
 
 ## How the token system works
 

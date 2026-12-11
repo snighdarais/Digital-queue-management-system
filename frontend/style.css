@@ -49,6 +49,11 @@ button:disabled:hover { transform: none; box-shadow: none; }
 @media (max-width: 900px) { html body .site-header { height: auto; min-height: 78px; padding: 12px 0; }.nav-wrap { flex-wrap: wrap; }.main-nav { flex: 1 1 100%; justify-content: flex-start; } }
 @media (max-width: 800px) { .facility-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }.limit-config { grid-template-columns: 1fr; }.limit-summary { grid-column: auto; } }
 @media (max-width: 560px) { .emergency-banner { align-items: flex-start; flex-direction: column; margin-top: 0; }.emergency-banner .button { width: 100%; }.capacity-panel > div { padding: 13px 10px; }.capacity-panel span { font-size: 10px; }.capacity-panel strong { font-size: 19px; }.facility-grid { grid-template-columns: 1fr; }.limit-form { flex-wrap: wrap; }.limit-form label { flex-basis: 100%; }.limit-form input { flex: 1 1 90px; }.limit-form button { flex: 1 1 auto; }.limit-summary { gap: 10px 16px; }.emergency-card { padding: 16px; } }
+.admin-auth-card { margin-bottom: 22px; }
+.admin-auth-card h2 { margin: 0 0 8px; font: 600 22px 'Space Grotesk', sans-serif; }
+.admin-auth-card .form-note { margin: 0 0 18px; }
+.admin-auth-card .full-width { grid-column: 1 / -1; }
+.support-inbox { margin-top: 22px; }
 :root { --ink: #17332f; --muted: #6d807d; --teal: #167c72; --teal-dark: #0e5e58; --mint: #e4f3ed; --cream: #f7faf7; --line: #dce8e2; --white: #ffffff; --coral: #c85b4f; --shadow: 0 18px 45px rgba(23, 51, 47, .09); }
 html { scroll-behavior: smooth; }
 body { margin: 0; background: var(--cream); color: var(--ink); font-family: 'DM Sans', sans-serif; }
