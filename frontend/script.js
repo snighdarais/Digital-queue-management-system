@@ -48,6 +48,7 @@ const fallbackQueueHospitals = [
 ];
 let state = { ...defaultState, patients: [] };
 let queueReady = false;
+let queueLoadError = '';
 let registrationPending = false;
 let queueHospitals = [];
 let activeQueueKey = LEGACY_QUEUE_KEY;
@@ -231,9 +232,10 @@ function updateOverview() {
   document.getElementById('adminWait').textContent = `${getAverageWait()} min`;
   document.getElementById('queueStatusBadge').textContent = waiting ? `${waiting} waiting` : 'Queue empty';
   const hasRegistrationHospital = Boolean(registrationHospital.value);
-  document.getElementById('currentPatientCount').textContent = hasRegistrationHospital ? state.patients.length : '--';
-  document.getElementById('maxTokenCount').textContent = hasRegistrationHospital ? state.maxTokens : '--';
-  document.getElementById('remainingTokenCount').textContent = hasRegistrationHospital ? getRemainingTokens() : '--';
+  const registrationQueueReady = hasRegistrationHospital && queueReady;
+  document.getElementById('currentPatientCount').textContent = registrationQueueReady ? state.registeredCount : '--';
+  document.getElementById('maxTokenCount').textContent = registrationQueueReady ? state.maxTokens : '--';
+  document.getElementById('remainingTokenCount').textContent = registrationQueueReady ? getRemainingTokens() : '--';
   document.getElementById('adminRegisteredCount').textContent = state.registeredCount;
   document.getElementById('adminMaxTokenCount').textContent = state.maxTokens;
   document.getElementById('adminRemainingTokenCount').textContent = getRemainingTokens();
@@ -241,9 +243,23 @@ function updateOverview() {
   if (document.activeElement !== limitInput) {
     limitInput.value = state.maxTokens;
   }
-  document.getElementById('registrationLimitMessage').classList.toggle('hidden', !hasRegistrationHospital || getRemainingTokens() > 0);
+  document.getElementById('registrationLimitMessage').classList.toggle('hidden', !registrationQueueReady || getRemainingTokens() > 0);
   document.querySelector('#registrationForm button[type="submit"]').disabled =
-    !queueReady || registrationPending || !registrationHospital.value || getRemainingTokens() === 0;
+    !registrationQueueReady || registrationPending || getRemainingTokens() === 0;
+  const registrationMessage = document.getElementById('registrationButtonMessage');
+  if (!hasRegistrationHospital) {
+    registrationMessage.textContent = 'Choose a hospital to load its queue and continue.';
+  } else if (!queueReady) {
+    registrationMessage.textContent = queueLoadError
+      ? `The selected queue could not be loaded: ${queueLoadError}`
+      : 'Loading the selected queue…';
+  } else if (registrationPending) {
+    registrationMessage.textContent = 'Registering your token…';
+  } else if (getRemainingTokens() === 0) {
+    registrationMessage.textContent = 'This hospital has reached its token limit.';
+  } else {
+    registrationMessage.textContent = 'Queue ready. Complete the form to register.';
+  }
   renderPatientTable();
 }
 
@@ -649,6 +665,7 @@ async function refreshSupportInbox() {
 
 async function initializeQueue() {
   const message = document.getElementById('adminMessage');
+  queueLoadError = '';
   try {
     const result = await apiRequest('/api/queue/hospitals');
     if (!Array.isArray(result.hospitals) || !result.hospitals.length) {
@@ -685,6 +702,7 @@ async function initializeQueue() {
     message.classList.remove('error');
   } catch (error) {
     console.error('Queue initialization error:', error);
+    queueLoadError = error.message;
     queueHospitals = fallbackQueueHospitals;
     const registrationSelect = document.getElementById('registrationHospital');
     const statusSelect = document.getElementById('statusHospital');
@@ -740,6 +758,7 @@ async function selectActiveQueue(hospitalKey) {
   const message = document.getElementById('adminMessage');
   activeQueueKey = hospitalKey;
   queueReady = false;
+  queueLoadError = '';
   updateOverview();
   try {
     await refreshQueue(hospitalKey);
@@ -747,6 +766,8 @@ async function selectActiveQueue(hospitalKey) {
     message.classList.remove('error');
   } catch (error) {
     console.error('Could not load selected hospital queue:', error);
+    queueLoadError = error.message;
+    updateOverview();
     message.textContent = error.message;
     message.classList.add('error');
   }
@@ -827,6 +848,7 @@ window.setInterval(() => {
   refreshQueue(activeQueueKey).catch((error) => {
     console.error('Queue refresh error:', error);
     queueReady = false;
+    queueLoadError = error.message;
     updateOverview();
     const message = document.getElementById('adminMessage');
     message.textContent = 'Live queue updates are unavailable. Check the server connection.';
