@@ -13,11 +13,11 @@ Automated tests run with `npm --prefix backend test`. They use temporary SQLite 
 | REG-03 | Two facilities | Each facility has its own token sequence and limit. | API integration test. |
 | QUEUE-01 | Status lookup | Returns token status and waiting position without patient name/phone. | API integration test. |
 | QUEUE-02 | Call next | Changes the earliest waiting token to served. | API integration test. |
-| QUEUE-03 | Reset | Clears only the selected facility queue and resets its limit. | API integration test. |
+| QUEUE-03 | Reset | Archives only the selected facility's active tokens, preserves patient/token history and schedules, resets its limit, and continues token numbering. | API integration test. |
 | SUPPORT-01 | Valid support request | Stores a request and returns a confirmation. | API integration test. |
 | SUPPORT-02 | Staff inbox | Returns stored requests only through the protected route in production. | Route policy reviewed; add Firebase integration test before release. |
 | DB-01 | Legacy SQLite migration | Existing unassigned records remain in the legacy queue. | API integration test. |
 | DB-02 | PostgreSQL/Cloud SQL | Schema creation, migrations, concurrent registration and restart persistence work. | Must be run against a disposable PostgreSQL database before release. |
 | UI-01 | Responsive layout | Test phone, tablet, and desktop sizes without horizontal overflow. | Manual browser test required. |
 
-Use synthetic data only. Do not test resets against a database containing records you need to keep. Emergency guidance is not an emergency-response channel.
+Use synthetic data only. Reset tests must use an isolated test database and verify that patient/token history is preserved. Emergency guidance is not an emergency-response channel.

@@ -33,9 +33,11 @@ The [project documentation index](docs/README.md) links to the user guide, proje
    npm --prefix backend start
    ```
 
-4. Open <http://localhost:5000> in your browser. Keep the terminal open while using the website.
+4. Open <http://localhost:5051> in your browser. Keep the terminal open while using the website.
 
 The server initializes the SQLite schema automatically. The frontend is served by the same server as the API; opening `frontend/index.html` directly with a `file://` URL will not connect to the API. On `localhost`, the Admin screen is available for local demonstration without sign-in. This local-only mode is not safe to expose to a network.
+
+If you use VS Code Live Server at `http://127.0.0.1:5500`, the frontend connects to the backend at `http://127.0.0.1:5051`. Start the backend separately with `npm --prefix backend start`.
 
 The server binds to `127.0.0.1` by default. Hosted deployments use Firebase Authentication through a backend sign-in endpoint and an HttpOnly session cookie; staff access requires the Firebase custom claim `admin: true`. No Firebase API key or ID token is sent from browser code. Public token lookup returns queue status without patient names; patient lists, token lists, queue changes, support inbox and emergency-request API access require administrator authorization in production.
 
@@ -60,11 +62,15 @@ These are preparation instructions, not a deployment. A real release still requi
 
 - Patients select from the 14 unique hospitals and clinics in the Sullia directory before registering. Repeated directory entries for the same hospital (for example its emergency, pediatric, or orthopaedic listing) share one selectable queue rather than creating duplicate queues.
 - Department choices are filtered by the selected facility category. General hospitals include General Medicine, Eye Care, Skin / Dermatology, Dental Care, Pediatrics, Orthopedics, Women's Health, ENT, Cardiology, General Surgery, and Other / Not Listed. Specialty clinics show their relevant department plus Other / Not Listed. Departments are routing labels only; patients should call to confirm a facility actually provides the service.
-- Each hospital has an independent token sequence, queue registration limit (default 50), waiting count, and current token. The limit does not renew automatically at midnight; staff must reset the queue when starting a new camp/session. Tokens can repeat between hospitals, so queue lookup requires both the hospital and token number.
-- Registration saves the patient and hospital-specific token together in SQLite. Backend validation enforces the selected hospital’s department list and queue capacity.
-- **Admin** lets staff select a hospital, review that queue, call the next patient, change that hospital's limit, or reset only that hospital's queue.
-- Resetting a queue permanently deletes patient and token records in that queue and restores its limit to 50. There is no undo; support and emergency requests remain.
+- Each hospital has an independent token sequence, queue registration limit (default 50), waiting count, and current token. The limit does not renew automatically at midnight; staff can reset the active queue when starting a new camp/session. Token numbers continue after a reset and can repeat between hospitals, so queue lookup requires both the hospital and token number.
+- Queue counts and hospital/doctor availability refresh every five seconds while the page is visible. The current date, timestamps, and schedule checks use Asia/Kolkata; dates display as DD-MM-YYYY and times use 12-hour AM/PM.
+- The public directory shows staff-maintained schedules and calculates OPEN/CLOSED status. Token registration is blocked for facilities known to be closed. If hours are not configured, registration remains available with a clear warning to confirm the facility is open; staff schedules are needed for reliable status and wait estimates.
+- Admin staff can add, edit, and remove doctor profiles, including specialization, availability, working days, hours, and consultation duration. A missing doctor schedule is shown as unavailable rather than replaced with a made-up value.
+- Registration assigns the next hospital-specific token in a database transaction and stores its generation time. Retry keys prevent duplicate tokens after a repeated submission. Waiting estimates use active queue positions, doctor schedules, consultation duration, and facility hours; estimates remain unavailable when required schedules are missing and are not a guarantee.
+- **Admin** lets staff select a hospital, review queue totals, call the next eligible patient, mark a consultation complete, cancel a waiting token, manage hours/doctors, change that hospital's limit, or reset only that hospital's queue.
+- Resetting a queue archives its active tokens and restores its limit to 50. Patient registrations, token history, doctor schedules, and facility hours are preserved; new registrations continue after the last token number used at that facility.
 - The previous queue remains available in Admin as **Legacy / unassigned registrations**. Existing patients and tokens are preserved as legacy records by the automatic schema migration; they are not assigned to a facility.
+- Facility hours, working days, doctor profiles, consultation duration, and token lifecycle timestamps are persisted in the existing database. Existing facilities remain unconfigured until staff enter verified schedules; no schedules or doctor profiles are seeded with assumed values.
 - Support and emergency requests are not removed when any hospital queue is reset.
 - Patient, token, queue-limit, support-request, and emergency-request data are stored in SQLite and persist across page refreshes.
 - Customer support requests are saved in the database, but this project demo does not send alerts or provide real-time monitoring.
@@ -82,7 +88,7 @@ These are preparation instructions, not a deployment. A real release still requi
 1. Open **Get Token**, select a hospital, and confirm the department choices update. Register a patient and note the hospital and token number.
 2. Register another patient at that hospital and use **Check queue** with that hospital and token; confirm the waiting position.
 3. Register a patient at another hospital and confirm the new hospital starts an independent token sequence.
-4. Open **Admin**, select each hospital, and confirm the patient list, counters, call-next action, token limit, and reset apply only to that hospital.
+4. Open **Admin**, select a hospital, configure verified facility hours and working days, then add doctor schedules. Confirm the facility status, doctor availability, wait estimate, call-next, completion, cancellation, and limit apply only to that hospital.
 5. Select **Legacy / unassigned registrations** in Admin and confirm previous registrations remain accessible without being assigned to a hospital.
 6. Refresh the page and confirm hospital queue records persist.
 7. Submit a support request and verify the confirmation; confirm a row was added to the `support_requests` table in SQLite.

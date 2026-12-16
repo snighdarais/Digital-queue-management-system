@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { randomUUID } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs/promises");
@@ -85,7 +86,7 @@ test("website API validates and serializes queue operations", async (t) => {
         return { response, body };
     }
 
-    async function postRegistration(name, phone) {
+    async function postRegistration(name, phone, registrationKey = randomUUID()) {
         return request("/api/registrations", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -95,12 +96,13 @@ test("website API validates and serializes queue operations", async (t) => {
                 patientGender: "Other",
                 patientPhone: phone,
                 healthProblem: "Routine check-up",
-                department: "General Medicine"
+                department: "General Medicine",
+                registrationKey
             })
         });
     }
 
-    async function postHospitalRegistration(name, phone, hospitalKey, department) {
+    async function postHospitalRegistration(name, phone, hospitalKey, department, registrationKey = randomUUID()) {
         return request("/api/registrations", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -111,13 +113,15 @@ test("website API validates and serializes queue operations", async (t) => {
                 patientPhone: phone,
                 healthProblem: "Routine check-up",
                 department,
-                hospitalKey
+                hospitalKey,
+                registrationKey
             })
         });
     }
 
     const authMode = await request("/api/auth/mode");
     assert.equal(authMode.response.status, 200);
+    assert.match(authMode.response.headers.get("content-type"), /application\/json/i);
     assert.equal(authMode.body.authenticationRequired, false);
     const localLogin = await request("/api/auth/login", {
         method: "POST",
@@ -125,7 +129,23 @@ test("website API validates and serializes queue operations", async (t) => {
         body: JSON.stringify({ email: "admin@example.test", password: "not-a-real-password" })
     });
     assert.equal(localLogin.response.status, 404);
+    assert.match(localLogin.response.headers.get("content-type"), /application\/json/i);
     assert.equal(localLogin.body.success, false);
+    assert.equal(
+        localLogin.body.message,
+        "Hosted administrator sign-in is not enabled in local demo mode."
+    );
+    const liveServerPreflight = await fetch(`${baseUrl}/api/auth/login`, {
+        method: "OPTIONS",
+        headers: {
+            Origin: "http://127.0.0.1:5500",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type"
+        }
+    });
+    assert.equal(liveServerPreflight.status, 204);
+    assert.equal(liveServerPreflight.headers.get("access-control-allow-origin"), "http://127.0.0.1:5500");
+    assert.match(liveServerPreflight.headers.get("access-control-allow-methods"), /POST/);
 
     const homeResponse = await fetch(baseUrl);
     assert.equal(homeResponse.status, 200);
@@ -148,7 +168,8 @@ test("website API validates and serializes queue operations", async (t) => {
             patientGender: "Other",
             patientPhone: "1234567890",
             healthProblem: "Test",
-            department: "General Medicine"
+            department: "General Medicine",
+            registrationKey: randomUUID()
         })
     });
     assert.equal(invalidRegistration.response.status, 400);
@@ -247,6 +268,12 @@ test("website API validates and serializes queue operations", async (t) => {
     const queueHospitals = await request("/api/queue/hospitals");
     assert.equal(queueHospitals.response.status, 200);
     assert.equal(queueHospitals.body.hospitals.length, 14);
+    const kvgAvailabilityDefaults = queueHospitals.body.hospitals.find((hospital) => hospital.key === "kvg-medical-college");
+    assert.equal(kvgAvailabilityDefaults.openingTime, null);
+    assert.equal(kvgAvailabilityDefaults.closingTime, null);
+    assert.equal(kvgAvailabilityDefaults.doctorStatus, "unknown");
+    assert.equal(kvgAvailabilityDefaults.scheduleStatus, "unconfigured");
+    assert.deepEqual(kvgAvailabilityDefaults.doctors, []);
     assert.deepEqual(
         queueHospitals.body.hospitals.find((hospital) => hospital.key === "kvg-medical-college").departments,
         [
@@ -273,6 +300,170 @@ test("website API validates and serializes queue operations", async (t) => {
     );
     assert.equal(new Set(queueHospitals.body.hospitals.map((hospital) => hospital.key)).size, 14);
 
+    const unconfiguredRegistration = await postHospitalRegistration(
+        "Unconfigured Schedule Patient",
+        "2234567894",
+        "svm-hospital",
+        "General Medicine"
+    );
+    assert.equal(unconfiguredRegistration.response.status, 201);
+    assert.equal(unconfiguredRegistration.body.token.tokenNumber, "1");
+    assert.equal(unconfiguredRegistration.body.token.estimatedWaitMinutes, null);
+
+    const weekdayShortNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const todayWeekday = weekdayShortNames.indexOf(new Intl.DateTimeFormat("en-US", {
+        timeZone: "Asia/Kolkata",
+        weekday: "short"
+    }).format(new Date()));
+    const closedDay = (todayWeekday + 1) % 7;
+    const closedSchedule = await request("/api/queue/availability", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            hospitalKey: "kvg-medical-college",
+            openingTime: "09:00",
+            closingTime: "17:00",
+            workingDays: [closedDay]
+        })
+    });
+    assert.equal(closedSchedule.response.status, 200);
+    assert.equal(
+        (await request("/api/queue/hospitals")).body.hospitals.find((hospital) => hospital.key === "kvg-medical-college").isOpen,
+        false
+    );
+    const closedRegistration = await postHospitalRegistration(
+        "Closed Facility Patient",
+        "2234567898",
+        "kvg-medical-college",
+        "General Medicine"
+    );
+    assert.equal(closedRegistration.response.status, 409);
+
+    const availabilityUpdate = await request("/api/queue/availability", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            hospitalKey: "kvg-medical-college",
+            openingTime: "00:00",
+            closingTime: "23:59",
+            workingDays: [0, 1, 2, 3, 4, 5, 6]
+        })
+    });
+    assert.equal(availabilityUpdate.response.status, 200);
+    const updatedHospitals = await request("/api/queue/hospitals");
+    const updatedKvg = updatedHospitals.body.hospitals.find((hospital) => hospital.key === "kvg-medical-college");
+    assert.equal(updatedKvg.openingTime, "00:00");
+    assert.equal(updatedKvg.closingTime, "23:59");
+    assert.equal(updatedKvg.isOpen, true);
+    assert.deepEqual(updatedKvg.workingDays, [0, 1, 2, 3, 4, 5, 6]);
+
+    const invalidAvailability = await request("/api/queue/availability", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            hospitalKey: "kvg-medical-college",
+            openingTime: "09:00",
+            closingTime: "09:00",
+            workingDays: [1, 2, 3]
+        })
+    });
+    assert.equal(invalidAvailability.response.status, 400);
+
+    const doctorSchedule = await request("/api/doctors", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            hospitalKey: "kvg-medical-college",
+            doctorName: "Test Doctor",
+            specialization: "General Medicine",
+            availabilityStatus: "available",
+            openingTime: "00:00",
+            closingTime: "23:59",
+            workingDays: [0, 1, 2, 3, 4, 5, 6],
+            consultationMinutes: 10
+        })
+    });
+    assert.equal(doctorSchedule.response.status, 201);
+    const doctorId = doctorSchedule.body.doctorId;
+    const doctorUpdate = await request(`/api/doctors/${doctorId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            hospitalKey: "kvg-medical-college",
+            doctorName: "Test Doctor",
+            specialization: "General Medicine",
+            availabilityStatus: "available",
+            openingTime: "00:00",
+            closingTime: "23:59",
+            workingDays: [0, 1, 2, 3, 4, 5, 6],
+            consultationMinutes: 10
+        })
+    });
+    assert.equal(doctorUpdate.response.status, 200);
+    const availableKvg = (await request("/api/queue/hospitals")).body.hospitals.find((hospital) => hospital.key === "kvg-medical-college");
+    assert.equal(availableKvg.doctors.length, 1);
+    assert.equal(availableKvg.doctors[0].doctor_name, "Test Doctor");
+    assert.equal(availableKvg.doctors[0].available, true);
+
+    const idempotencyKey = randomUUID();
+    const firstIdempotentRegistration = await postHospitalRegistration(
+        "KVG Patient",
+        "2234567891",
+        "kvg-medical-college",
+        "Pediatrics",
+        idempotencyKey
+    );
+    assert.equal(firstIdempotentRegistration.response.status, 201);
+    assert.equal(firstIdempotentRegistration.body.token.peopleAhead, 0);
+    assert.equal(firstIdempotentRegistration.body.token.estimatedWaitMinutes, 0);
+    assert.equal(firstIdempotentRegistration.body.token.doctor.doctor_name, "Test Doctor");
+    assert.ok(firstIdempotentRegistration.body.token.registeredAt);
+    const secondKvgRegistration = await postHospitalRegistration(
+        "Second KVG Patient",
+        "2234567893",
+        "kvg-medical-college",
+        "Pediatrics"
+    );
+    assert.equal(secondKvgRegistration.response.status, 201);
+    assert.equal(secondKvgRegistration.body.token.tokenNumber, "2");
+    assert.equal(secondKvgRegistration.body.token.peopleAhead, 1);
+    assert.equal(secondKvgRegistration.body.token.estimatedWaitMinutes, 10);
+    assert.ok(secondKvgRegistration.body.token.estimatedConsultationStartAt);
+    const repeatedRegistration = await postHospitalRegistration(
+        "KVG Patient",
+        "2234567891",
+        "kvg-medical-college",
+        "Pediatrics",
+        idempotencyKey
+    );
+    assert.equal(repeatedRegistration.response.status, 200);
+    assert.equal(repeatedRegistration.body.token.tokenNumber, firstIdempotentRegistration.body.token.tokenNumber);
+    assert.equal(repeatedRegistration.body.registeredCount, 2);
+    assert.equal(repeatedRegistration.body.waitingCount, 2);
+
+    const calledNext = await request("/api/queue/next", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hospitalKey: "kvg-medical-college" })
+    });
+    assert.equal(calledNext.response.status, 200);
+    assert.equal(calledNext.body.token.doctorName, "Test Doctor");
+    const servingDoctor = (await request("/api/queue/hospitals")).body.hospitals.find((hospital) => hospital.key === "kvg-medical-college").doctors[0];
+    assert.equal(servingDoctor.available, false);
+    assert.equal(servingDoctor.availabilityLabel, "In consultation");
+    assert.ok(servingDoctor.nextAvailableAt);
+    const completedCall = await request(`/api/tokens/${firstIdempotentRegistration.body.token.id}/status`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "Served" })
+    });
+    assert.equal(completedCall.response.status, 200);
+    const availableDoctor = (await request("/api/queue/hospitals")).body.hospitals.find((hospital) => hospital.key === "kvg-medical-college").doctors[0];
+    assert.equal(availableDoctor.available, true);
+    const completedQueue = await request("/api/queue?hospitalKey=kvg-medical-college");
+    assert.equal(completedQueue.body.queue.completed_count, 1);
+    assert.equal(completedQueue.body.queue.serving_token, 0);
+
     const invalidHospitalDepartment = await postHospitalRegistration(
         "Wrong Department",
         "2234567890",
@@ -280,6 +471,20 @@ test("website API validates and serializes queue operations", async (t) => {
         "Not A Department"
     );
     assert.equal(invalidHospitalDepartment.response.status, 400);
+
+    for (const hospitalKey of ["taluk-government-hospital", "jyothi-hospital", "siri-dental-clinic", "prasad-netralaya"]) {
+        const schedule = await request("/api/queue/availability", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                hospitalKey,
+                openingTime: "00:00",
+                closingTime: "23:59",
+                workingDays: [0, 1, 2, 3, 4, 5, 6]
+            })
+        });
+        assert.equal(schedule.response.status, 200);
+    }
 
     const skinRegistration = await postHospitalRegistration(
         "Skin Patient",
@@ -300,12 +505,7 @@ test("website API validates and serializes queue operations", async (t) => {
     );
     assert.equal(invalidClinicDepartment.response.status, 400);
 
-    const kvgRegistration = await postHospitalRegistration(
-        "KVG Patient",
-        "2234567891",
-        "kvg-medical-college",
-        "Pediatrics"
-    );
+    const kvgRegistration = firstIdempotentRegistration;
     const jyothiRegistration = await postHospitalRegistration(
         "Jyothi Patient",
         "2234567892",
@@ -317,6 +517,13 @@ test("website API validates and serializes queue operations", async (t) => {
     assert.equal(kvgRegistration.body.token.tokenNumber, "1");
     assert.equal(jyothiRegistration.body.token.tokenNumber, "1");
     assert.equal(jyothiRegistration.body.token.hospitalKey, "jyothi-hospital");
+    const cancelledToken = await request(`/api/tokens/${jyothiRegistration.body.token.id}/status`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "Cancelled" })
+    });
+    assert.equal(cancelledToken.response.status, 200);
+    assert.equal((await request("/api/queue?hospitalKey=jyothi-hospital")).body.queue.cancelled_count, 1);
 
     const dentalRegistration = await postHospitalRegistration(
         "Dental Patient",
@@ -339,24 +546,26 @@ test("website API validates and serializes queue operations", async (t) => {
 
     const kvgQueue = await request("/api/queue?hospitalKey=kvg-medical-college");
     const jyothiQueue = await request("/api/queue?hospitalKey=jyothi-hospital");
-    assert.equal(kvgQueue.body.queue.registered_count, 1);
+    assert.equal(kvgQueue.body.queue.registered_count, 2);
     assert.equal(jyothiQueue.body.queue.registered_count, 1);
     const publicKvgToken = (await request("/api/tokens/1?hospitalKey=kvg-medical-college")).body.token;
     const publicJyothiToken = (await request("/api/tokens/1?hospitalKey=jyothi-hospital")).body.token;
-    assert.equal(publicKvgToken.status, "Waiting");
-    assert.equal(publicJyothiToken.status, "Waiting");
+    assert.equal(publicKvgToken.status, "Served");
+    assert.equal(publicJyothiToken.status, "Cancelled");
+    const publicSecondKvgToken = (await request("/api/tokens/2?hospitalKey=kvg-medical-college")).body.token;
+    assert.equal(publicSecondKvgToken.status, "Waiting");
     assert.equal(Object.hasOwn(publicKvgToken, "patient_name"), false);
     assert.equal(Object.hasOwn(publicJyothiToken, "patient_name"), false);
 
     const hospitalLimit = await request("/api/queue/limit", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ maxTokens: 1, hospitalKey: "kvg-medical-college" })
+        body: JSON.stringify({ maxTokens: 2, hospitalKey: "kvg-medical-college" })
     });
     assert.equal(hospitalLimit.response.status, 200);
     const fullHospitalRegistration = await postHospitalRegistration(
         "KVG Another Patient",
-        "2234567893",
+        "2234567899",
         "kvg-medical-college",
         "General Medicine"
     );
@@ -372,6 +581,63 @@ test("website API validates and serializes queue operations", async (t) => {
     const resetKvg = await request("/api/queue?hospitalKey=kvg-medical-college", { method: "DELETE" });
     assert.equal(resetKvg.response.status, 200);
     assert.equal((await request("/api/queue?hospitalKey=kvg-medical-college")).body.queue.registered_count, 0);
+    assert.equal((await request("/api/queue?hospitalKey=kvg-medical-college")).body.queue.max_tokens, 50);
+    assert.equal((await request("/api/tokens?hospitalKey=kvg-medical-college")).body.tokens.length, 0);
+    const firstPatientAfterReset = await request("/api/tokens/1?hospitalKey=kvg-medical-college");
+    const secondPatientAfterReset = await request("/api/tokens/2?hospitalKey=kvg-medical-college");
+    assert.equal(firstPatientAfterReset.body.token.status, "Served");
+    assert.equal(secondPatientAfterReset.body.token.status, "Cancelled");
+    const firstPostResetRegistration = await postHospitalRegistration(
+        "Post Reset KVG Patient",
+        "2234567801",
+        "kvg-medical-college",
+        "General Medicine"
+    );
+    const secondPostResetRegistration = await postHospitalRegistration(
+        "Second Post Reset KVG Patient",
+        "2234567802",
+        "kvg-medical-college",
+        "General Medicine"
+    );
+    assert.equal(firstPostResetRegistration.response.status, 201);
+    assert.equal(secondPostResetRegistration.response.status, 201);
+    assert.equal(firstPostResetRegistration.body.token.tokenNumber, "3");
+    assert.equal(secondPostResetRegistration.body.token.tokenNumber, "4");
+    const calledAfterReset = await request("/api/queue/next", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hospitalKey: "kvg-medical-college" })
+    });
+    assert.equal(calledAfterReset.response.status, 200);
+    assert.equal(calledAfterReset.body.token.tokenNumber, "3");
+    const completedAfterReset = await request(`/api/tokens/${firstPostResetRegistration.body.token.id}/status`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "Served" })
+    });
+    assert.equal(completedAfterReset.response.status, 200);
+    const refreshedKvgQueue = await request("/api/queue?hospitalKey=kvg-medical-college");
+    assert.equal(refreshedKvgQueue.body.queue.registered_count, 2);
+    assert.equal(refreshedKvgQueue.body.queue.completed_count, 1);
+    assert.equal(refreshedKvgQueue.body.queue.waiting_count, 1);
+
+    const resetKvgAgain = await request("/api/queue?hospitalKey=kvg-medical-college", { method: "DELETE" });
+    assert.equal(resetKvgAgain.response.status, 200);
+    assert.equal((await request("/api/queue?hospitalKey=kvg-medical-college")).body.queue.registered_count, 0);
+    const preservedKvgPatients = (await request("/api/patients")).body.patients
+        .filter((patient) => patient.hospital_key === "kvg-medical-college");
+    assert.equal(preservedKvgPatients.length, 4);
+    const kvgAfterReset = (await request("/api/queue/hospitals")).body.hospitals
+        .find((hospital) => hospital.key === "kvg-medical-college");
+    assert.equal(kvgAfterReset.doctors.length, 1);
+    assert.equal(kvgAfterReset.openingTime, "00:00");
+
+    const removedDoctor = await request(`/api/doctors/${doctorId}?hospitalKey=kvg-medical-college`, { method: "DELETE" });
+    assert.equal(removedDoctor.response.status, 200);
+    assert.equal(
+        (await request("/api/queue/hospitals")).body.hospitals.find((hospital) => hospital.key === "kvg-medical-college").doctors.length,
+        0
+    );
     assert.equal((await request("/api/queue?hospitalKey=jyothi-hospital")).body.queue.registered_count, 2);
 
     const reset = await request("/api/queue", { method: "DELETE" });
@@ -381,6 +647,9 @@ test("website API validates and serializes queue operations", async (t) => {
     assert.equal(emptyQueue.body.queue.max_tokens, 50);
     assert.equal(emptyQueue.body.queue.current_token, 0);
     assert.equal((await request("/api/tokens")).body.tokens.length, 0);
+    const preservedLegacyPatients = (await request("/api/patients")).body.patients;
+    assert.equal(preservedLegacyPatients.some((patient) => patient.patient_name === "Patient One"), true);
+    assert.equal((await readDatabaseValue(databasePath, "SELECT COUNT(*) AS count FROM patients WHERE hospital_key IS NULL")).count, 2);
     assert.equal((await readDatabaseValue(databasePath, "SELECT COUNT(*) AS count FROM support_requests")).count, 1);
 
     const missingRoute = await request("/api/does-not-exist");
@@ -419,7 +688,12 @@ test("schema migration keeps existing registrations in the legacy queue", async 
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 max_tokens INTEGER NOT NULL DEFAULT 50 CHECK (max_tokens BETWEEN 1 AND 1000)
             );
+            CREATE TABLE hospital_queue_settings (
+                hospital_key TEXT PRIMARY KEY,
+                max_tokens INTEGER NOT NULL DEFAULT 50 CHECK (max_tokens BETWEEN 1 AND 1000)
+            );
             INSERT INTO queue_settings (id, max_tokens) VALUES (1, 20);
+            INSERT INTO hospital_queue_settings (hospital_key, max_tokens) VALUES ('legacy', 20);
             INSERT INTO patients (patient_name, age, gender, phone, health_problem, department)
             VALUES ('Existing Patient', 40, 'Other', '1234567890', 'Check-up', 'General Medicine');
             INSERT INTO tokens (token_number, patient_id, department)
@@ -469,4 +743,9 @@ test("schema migration keeps existing registrations in the legacy queue", async 
     const hospitalQueue = await fetch(`${baseUrl}/api/queue?hospitalKey=kvg-medical-college`).then((response) => response.json());
     assert.equal(hospitalQueue.queue.registered_count, 0);
     assert.equal(hospitalQueue.queue.max_tokens, 50);
+    const migratedHospitalSettings = await fetch(`${baseUrl}/api/queue/hospitals`).then((response) => response.json());
+    const migratedKvg = migratedHospitalSettings.hospitals.find((hospital) => hospital.key === "kvg-medical-college");
+    assert.equal(migratedKvg.openingTime, null);
+    assert.equal(migratedKvg.closingTime, null);
+    assert.equal(migratedKvg.doctorStatus, "unknown");
 });

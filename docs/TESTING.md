@@ -24,7 +24,7 @@ Start the app using the instructions in the [User and Operator Guide](USER_GUIDE
 6. **Check Queue** requires the same facility and token and shows the appropriate waiting position.
 7. **Admin** shows data for the selected facility; marking a token served updates its status and queue counters.
 8. A queue limit can be changed within the accepted range, but not below the number already registered.
-9. Reset a disposable test queue and confirm only that queue is cleared and its limit returns to 50. Do not reset a queue containing data you want to keep.
+9. Reset a disposable test queue and confirm only that queue's active tokens are archived, patient/schedule history remains, and its limit returns to 50.
 10. Submit a support request and confirm it is stored and visible only in the signed-in staff inbox. Review the Emergency page and confirm it directs urgent cases to emergency services; do not treat it as a monitored request channel.
 11. Refresh the page and confirm the demo data persists.
 12. Check the layout at desktop, tablet and mobile viewport widths.
@@ -33,7 +33,7 @@ Start the app using the instructions in the [User and Operator Guide](USER_GUIDE
 
 ## Safe test data
 
-Use fictional names and phone numbers reserved for testing in your own environment. Do not enter real patient details. Queue reset permanently deletes the selected queue's patient and token rows.
+Use fictional names and phone numbers reserved for testing in your own environment. Do not enter real patient details. Automated reset tests use temporary SQLite databases and verify that patient and token history is preserved.
 
 ## Reporting a test result
 

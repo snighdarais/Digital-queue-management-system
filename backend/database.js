@@ -71,7 +71,7 @@ if (usePostgres) {
             );
         },
         run(query, parameters, callback) {
-            const insertWithId = /^\s*INSERT\s+INTO\s+(patients|tokens|support_requests|emergency_requests)\b/i.test(query)
+            const insertWithId = /^\s*INSERT\s+INTO\s+(patients|tokens|doctors|support_requests|emergency_requests)\b/i.test(query)
                 && !/\bRETURNING\b/i.test(query);
             const sql = insertWithId ? `${query} RETURNING id` : query;
             postgresQuery(sql, parameters).then((result) => {
@@ -98,6 +98,32 @@ if (usePostgres) {
         await db.exec(postgresSchema);
         await db.exec("ALTER TABLE patients ADD COLUMN IF NOT EXISTS hospital_key TEXT");
         await db.exec("ALTER TABLE tokens ADD COLUMN IF NOT EXISTS hospital_key TEXT");
+        await db.exec("ALTER TABLE hospital_queue_settings ADD COLUMN IF NOT EXISTS opening_time TEXT");
+        await db.exec("ALTER TABLE hospital_queue_settings ADD COLUMN IF NOT EXISTS closing_time TEXT");
+        await db.exec("ALTER TABLE hospital_queue_settings ADD COLUMN IF NOT EXISTS working_days TEXT");
+        await db.exec("ALTER TABLE hospital_queue_settings ADD COLUMN IF NOT EXISTS doctor_status TEXT NOT NULL DEFAULT 'unknown'");
+        await db.exec("ALTER TABLE tokens ADD COLUMN IF NOT EXISTS registration_key TEXT");
+        await db.exec("ALTER TABLE tokens ADD COLUMN IF NOT EXISTS doctor_id INTEGER");
+        await db.exec(`
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conrelid = 'tokens'::regclass AND conname = 'tokens_doctor_id_fkey'
+                ) THEN
+                    ALTER TABLE tokens
+                    ADD CONSTRAINT tokens_doctor_id_fkey
+                    FOREIGN KEY (doctor_id) REFERENCES doctors(id) ON DELETE SET NULL;
+                END IF;
+            END $$;
+        `);
+        await db.exec("ALTER TABLE tokens ADD COLUMN IF NOT EXISTS called_at TIMESTAMPTZ");
+        await db.exec("ALTER TABLE tokens ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ");
+        await db.exec("ALTER TABLE tokens ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ");
+        await db.exec("ALTER TABLE tokens ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ");
+        await db.exec(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_tokens_registration_key ON tokens (registration_key) WHERE registration_key IS NOT NULL"
+        );
         await new Promise((resolve, reject) => {
             db.run(
                 `INSERT INTO hospital_queue_settings (hospital_key, max_tokens)
@@ -157,11 +183,42 @@ if (usePostgres) {
 
         const patientColumns = await dbAll("PRAGMA table_info(patients)");
         const tokenColumns = await dbAll("PRAGMA table_info(tokens)");
+        const hospitalSettingsColumns = await dbAll("PRAGMA table_info(hospital_queue_settings)");
         if (!patientColumns.some((column) => column.name === "hospital_key")) {
             await dbExec("ALTER TABLE patients ADD COLUMN hospital_key TEXT");
         }
         if (!tokenColumns.some((column) => column.name === "hospital_key")) {
             await dbExec("ALTER TABLE tokens ADD COLUMN hospital_key TEXT");
+        }
+        if (!hospitalSettingsColumns.some((column) => column.name === "opening_time")) {
+            await dbExec("ALTER TABLE hospital_queue_settings ADD COLUMN opening_time TEXT");
+        }
+        if (!hospitalSettingsColumns.some((column) => column.name === "closing_time")) {
+            await dbExec("ALTER TABLE hospital_queue_settings ADD COLUMN closing_time TEXT");
+        }
+        if (!hospitalSettingsColumns.some((column) => column.name === "working_days")) {
+            await dbExec("ALTER TABLE hospital_queue_settings ADD COLUMN working_days TEXT");
+        }
+        if (!hospitalSettingsColumns.some((column) => column.name === "doctor_status")) {
+            await dbExec("ALTER TABLE hospital_queue_settings ADD COLUMN doctor_status TEXT NOT NULL DEFAULT 'unknown'");
+        }
+        if (!tokenColumns.some((column) => column.name === "registration_key")) {
+            await dbExec("ALTER TABLE tokens ADD COLUMN registration_key TEXT");
+        }
+        if (!tokenColumns.some((column) => column.name === "doctor_id")) {
+            await dbExec("ALTER TABLE tokens ADD COLUMN doctor_id INTEGER");
+        }
+        if (!tokenColumns.some((column) => column.name === "called_at")) {
+            await dbExec("ALTER TABLE tokens ADD COLUMN called_at DATETIME");
+        }
+        if (!tokenColumns.some((column) => column.name === "completed_at")) {
+            await dbExec("ALTER TABLE tokens ADD COLUMN completed_at DATETIME");
+        }
+        if (!tokenColumns.some((column) => column.name === "cancelled_at")) {
+            await dbExec("ALTER TABLE tokens ADD COLUMN cancelled_at DATETIME");
+        }
+        if (!tokenColumns.some((column) => column.name === "archived_at")) {
+            await dbExec("ALTER TABLE tokens ADD COLUMN archived_at DATETIME");
         }
 
         const legacySettings = await dbGet("SELECT max_tokens FROM queue_settings WHERE id = 1");
@@ -180,6 +237,10 @@ if (usePostgres) {
         await dbExec(
             `CREATE UNIQUE INDEX IF NOT EXISTS idx_tokens_hospital_token_number
              ON tokens (COALESCE(hospital_key, 'legacy'), token_number)`
+        );
+        await dbExec(
+            `CREATE UNIQUE INDEX IF NOT EXISTS idx_tokens_registration_key
+             ON tokens (registration_key) WHERE registration_key IS NOT NULL`
         );
     })();
 }

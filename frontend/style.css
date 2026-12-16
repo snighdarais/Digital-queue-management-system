@@ -46,9 +46,38 @@ button:disabled:hover { transform: none; box-shadow: none; }
 .emergency-alert p, .emergency-actions p { color: var(--muted); font-size: 13px; line-height: 1.65; margin: 8px 0 0; }
 .emergency-actions { margin: 20px 0; }
 .emergency-card > .button-secondary { display: inline-flex; align-items: center; text-decoration: none; }
+.home-availability { display: grid; gap: 8px; margin-top: 16px; padding-top: 14px; border-top: 1px solid rgba(255,255,255,.2); color: #bfe1d7; font-size: 11px; }
+.home-availability span, .home-availability strong { display: block; }
+.home-availability strong { margin-top: 3px; color: var(--white); font-size: 12px; }
+.availability-config { grid-template-columns: minmax(180px, 1fr) 2fr; }
+.availability-form { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+.availability-form label { color: var(--muted); font-size: 11px; font-weight: 700; }
+.availability-form input, .availability-form select { min-width: 115px; padding: 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--cream); color: var(--ink); }
+.day-picker { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 9px; border: 1px solid var(--line); border-radius: 5px; }
+.day-picker legend { padding: 0 4px; color: var(--muted); font-size: 10px; font-weight: 700; }
+.day-picker label { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; }
+.day-picker input { min-width: 0; margin: 0; accent-color: var(--teal); }
+.availability-message { grid-column: 1 / -1; margin: 0; color: var(--teal-dark); font-size: 11px; }
+.availability-message.error { color: var(--coral); }
+.doctor-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; }
+.doctor-form > label { display: grid; gap: 5px; color: var(--muted); font-size: 11px; font-weight: 700; }
+.doctor-form input:not([type="checkbox"]), .doctor-form select { width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--cream); color: var(--ink); }
+.doctor-form .day-picker, .doctor-form-actions { grid-column: 1 / -1; }
+.doctor-form-actions { display: flex; gap: 8px; }
+.doctor-list { display: grid; gap: 8px; grid-column: 1 / -1; }
+.doctor-card { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--cream); }
+.doctor-card strong, .doctor-card span { display: block; }
+.doctor-card span { margin-top: 3px; color: var(--muted); font-size: 11px; }
+.doctor-card-actions { display: flex; gap: 6px; }
+.doctor-card-actions .button { min-height: 34px; padding: 0 10px; font-size: 11px; }
+.facility-status { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border-radius: 20px; font-size: 10px; font-weight: 700; }
+.facility-status:before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.facility-status.open { color: #18764c; background: #e4f3ed; }
+.facility-status.closed { color: #a63e36; background: #fff0ed; }
+.facility-status.unconfigured { color: var(--muted); background: #eef2ef; }
 @media (max-width: 900px) { html body .site-header { height: auto; min-height: 78px; padding: 12px 0; }.nav-wrap { flex-wrap: wrap; }.main-nav { flex: 1 1 100%; justify-content: flex-start; } }
 @media (max-width: 800px) { .facility-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }.limit-config { grid-template-columns: 1fr; }.limit-summary { grid-column: auto; } }
-@media (max-width: 560px) { .emergency-banner { align-items: flex-start; flex-direction: column; margin-top: 0; }.emergency-banner .button { width: 100%; }.capacity-panel > div { padding: 13px 10px; }.capacity-panel span { font-size: 10px; }.capacity-panel strong { font-size: 19px; }.facility-grid { grid-template-columns: 1fr; }.limit-form { flex-wrap: wrap; }.limit-form label { flex-basis: 100%; }.limit-form input { flex: 1 1 90px; }.limit-form button { flex: 1 1 auto; }.limit-summary { gap: 10px 16px; }.emergency-card { padding: 16px; } }
+@media (max-width: 560px) { .emergency-banner { align-items: flex-start; flex-direction: column; margin-top: 0; }.emergency-banner .button { width: 100%; }.capacity-panel > div { padding: 13px 10px; }.capacity-panel span { font-size: 10px; }.capacity-panel strong { font-size: 19px; }.facility-grid { grid-template-columns: 1fr; }.limit-form { flex-wrap: wrap; }.limit-form label { flex-basis: 100%; }.limit-form input { flex: 1 1 90px; }.limit-form button { flex: 1 1 auto; }.limit-summary { gap: 10px 16px; }.emergency-card { padding: 16px; }.availability-form { align-items: stretch; }.availability-form label { flex-basis: 100%; }.availability-form input, .availability-form select, .availability-form button { flex: 1 1 auto; }.doctor-form { grid-template-columns: 1fr; }.doctor-form .day-picker, .doctor-form-actions { grid-column: auto; }.doctor-card { align-items: flex-start; flex-direction: column; }.doctor-card-actions { width: 100%; }.doctor-card-actions .button { flex: 1; } }
 .admin-auth-card { margin-bottom: 22px; }
 .admin-auth-card h2 { margin: 0 0 8px; font: 600 22px 'Space Grotesk', sans-serif; }
 .admin-auth-card .form-note { margin: 0 0 18px; }

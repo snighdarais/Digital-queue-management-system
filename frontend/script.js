@@ -1,13 +1,43 @@
-const API_BASE_URL = '';
+const localHosts = new Set(['localhost', '127.0.0.1']);
+const API_BASE_URL = localHosts.has(window.location.hostname) && window.location.port === '5500'
+  ? 'http://127.0.0.1:5051'
+  : '';
 const defaultState = {
   patients: [],
   currentToken: 0,
+  servingToken: 0,
+  nextToken: null,
   maxTokens: 50,
   registeredCount: 0,
-  waitingCount: 0
+  waitingCount: 0,
+  completedCount: 0,
+  cancelledCount: 0,
+  estimatedWaitMinutes: null
 };
 const LEGACY_QUEUE_KEY = 'legacy';
+const queueTimeZone = 'Asia/Kolkata';
+const weekdayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const facilityCategories = ['General Hospitals', 'Dental Clinics', 'Eye Clinics', 'Pediatric/Children\'s Clinics', 'Orthopedics', 'Emergency Hospitals', 'Other Clinics'];
+const facilityQueueKeys = new Map([
+  ['Taluk Government Hospital, Sullia', 'taluk-government-hospital'],
+  ['Taluk Government Hospital, Sullia – children’s care', 'taluk-government-hospital'],
+  ['Taluk Government Hospital, Sullia – Orthopaedics', 'taluk-government-hospital'],
+  ['K.V.G. Medical College & Hospital', 'kvg-medical-college'],
+  ['K.V.G. Medical College & Hospital – Pediatrics', 'kvg-medical-college'],
+  ['K.V.G. Medical College & Hospital – Orthopaedics', 'kvg-medical-college'],
+  ['Jyothi Hospital, Sullia', 'jyothi-hospital'],
+  ['S.V.M. Hospital', 'svm-hospital'],
+  ['KVG Dental College & Hospital', 'kvg-dental-college'],
+  ['KVG Implant Centre', 'kvg-implant-centre'],
+  ['Soonthodu Dental Care', 'soonthodu-dental-care'],
+  ['Shilpa’s Dental Care', 'shilpas-dental-care'],
+  ['Siri Dental Clinic', 'siri-dental-clinic'],
+  ['Prasad Netralaya – Sullia', 'prasad-netralaya'],
+  ['Maithri Pediatric Clinic', 'maithri-pediatric-clinic'],
+  ['KVG Ayurveda Medical College & Hospital', 'kvg-ayurveda-hospital'],
+  ['Shree Clinic', 'shree-clinic'],
+  ['Krishna Clinic', 'krishna-clinic']
+]);
 const facilities = [
   { name: 'Taluk Government Hospital, Sullia', category: 'General Hospitals', location: 'Srirampete, NH 275, Sullia 574239', contact: '08257 230479', hours: 'Not verified; call the hospital to confirm OPD and emergency hours.', sources: [{ label: 'Karnataka hospital list', url: 'https://amkresourceinfo.com/wp-content/uploads/2023/03/KASS-Hospital-List.pdf' }] },
   { name: 'K.V.G. Medical College & Hospital', category: 'General Hospitals', location: 'Kurunjibag, Sullia 574327', contact: '08257 230316', hours: 'OPD reported Mon–Sat, 9:00 AM–5:00 PM; confirm with the hospital.', sources: [{ label: 'Official contact', url: 'https://kvgmch.org/contact-us/' }, { label: 'OPD hours listing', url: 'https://www.bajajfinservhealth.in/hospitals/dakshina-kannada/k-v-g-medical-college-and-hospital-sullia' }] },
@@ -54,6 +84,8 @@ let queueHospitals = [];
 let activeQueueKey = LEGACY_QUEUE_KEY;
 let adminUser = null;
 let localAdminMode = false;
+let lastStatusLookup = null;
+let pendingRegistration = null;
 
 function isLocalDevelopmentHost() {
   return ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
@@ -167,15 +199,30 @@ async function apiRequest(path, options) {
     throw new Error('Cannot connect to the backend. Make sure the website server is running.', { cause: error });
   }
 
-  let result;
+  let responseText;
   try {
-    result = await response.json();
+    responseText = await response.text();
   } catch (error) {
-    throw new Error('The backend returned an invalid response.', { cause: error });
+    throw new Error(`The backend response for ${path} could not be read.`, { cause: error });
   }
 
-  if (!result || typeof result !== 'object') {
-    throw new Error('The backend returned an invalid response.');
+  let result;
+  try {
+    result = JSON.parse(responseText);
+  } catch (error) {
+    const contentType = response.headers.get('content-type') || 'unknown content type';
+    const message = /text\/html/i.test(contentType)
+      ? `The app host returned a web page instead of API JSON for ${path}. Check that /api/** is routed to the backend.`
+      : `The backend returned an invalid JSON response for ${path} (HTTP ${response.status}, ${contentType}).`;
+    const responseError = new Error(message, { cause: error });
+    responseError.status = response.status;
+    throw responseError;
+  }
+
+  if (!result || typeof result !== 'object' || Array.isArray(result)) {
+    const error = new Error(`The backend returned an invalid JSON response for ${path}.`);
+    error.status = response.status;
+    throw error;
   }
   if (!response.ok || !result.success) {
     if (response.status === 401 && adminUser && !localAdminMode) {
@@ -199,7 +246,7 @@ function getWaitingPatients() {
 }
 
 function getAverageWait() {
-  return state.waitingCount * 10;
+  return state.estimatedWaitMinutes;
 }
 
 function getRemainingTokens() {
@@ -218,27 +265,47 @@ function showView(viewId, targetId) {
 
 function updateOverview() {
   const waiting = state.waitingCount;
-  const current = formatToken(state.currentToken);
+  const current = formatToken(state.servingToken);
   const activeHospital = getQueueHospital();
   const registrationHospital = document.getElementById('registrationHospital');
   document.getElementById('homeCurrentToken').textContent = current;
   document.getElementById('homeQueueHospital').textContent = activeHospital?.name || 'Legacy / unassigned';
   document.getElementById('homeWaitingCount').textContent = waiting;
   document.getElementById('homeRegisteredCount').textContent = state.registeredCount;
-  document.getElementById('homeAvgWait').textContent = `${getAverageWait()} min`;
+  document.getElementById('homeNextToken').textContent = formatToken(state.nextToken);
+  document.getElementById('homeAvgWait').textContent = getAverageWait() === null ? '--' : `${getAverageWait()} min`;
+  const activeAvailability = getHospitalAvailability(activeHospital);
+  document.getElementById('homeHospitalHours').textContent = activeAvailability.hours;
+  document.getElementById('homeDoctorAvailability').textContent = activeAvailability.doctors;
   document.getElementById('adminTotal').textContent = state.registeredCount;
-  document.getElementById('adminCurrent').textContent = current;
+  document.getElementById('adminCurrent').textContent = formatToken(state.servingToken);
+  document.getElementById('adminNext').textContent = formatToken(state.nextToken);
   document.getElementById('adminWaiting').textContent = waiting;
-  document.getElementById('adminWait').textContent = `${getAverageWait()} min`;
+  document.getElementById('adminCompleted').textContent = state.completedCount;
+  document.getElementById('adminCancelled').textContent = state.cancelledCount;
+  document.getElementById('adminWait').textContent = getAverageWait() === null ? 'Not available' : `${getAverageWait()} min`;
   document.getElementById('queueStatusBadge').textContent = waiting ? `${waiting} waiting` : 'Queue empty';
+  const selectedRegistrationHospital = getQueueHospital(registrationHospital.value);
   const hasRegistrationHospital = Boolean(registrationHospital.value);
-  const registrationQueueReady = hasRegistrationHospital && queueReady;
+  const registrationQueueReady = hasRegistrationHospital &&
+    queueReady &&
+    Boolean(selectedRegistrationHospital) &&
+    selectedRegistrationHospital.scheduleStatus !== 'closed';
   document.getElementById('currentPatientCount').textContent = registrationQueueReady ? state.registeredCount : '--';
   document.getElementById('maxTokenCount').textContent = registrationQueueReady ? state.maxTokens : '--';
   document.getElementById('remainingTokenCount').textContent = registrationQueueReady ? getRemainingTokens() : '--';
   document.getElementById('adminRegisteredCount').textContent = state.registeredCount;
   document.getElementById('adminMaxTokenCount').textContent = state.maxTokens;
   document.getElementById('adminRemainingTokenCount').textContent = getRemainingTokens();
+  const availabilityForm = document.getElementById('availabilityForm');
+  const doctorForm = document.getElementById('doctorForm');
+  const canEditAvailability = Boolean(activeHospital);
+  availabilityForm.querySelectorAll('input, select, button').forEach((control) => {
+    control.disabled = !canEditAvailability;
+  });
+  doctorForm.querySelectorAll('input, select, button').forEach((control) => {
+    control.disabled = !canEditAvailability;
+  });
   const limitInput = document.getElementById('maxTokenInput');
   if (document.activeElement !== limitInput) {
     limitInput.value = state.maxTokens;
@@ -249,10 +316,16 @@ function updateOverview() {
   const registrationMessage = document.getElementById('registrationButtonMessage');
   if (!hasRegistrationHospital) {
     registrationMessage.textContent = 'Choose a hospital to load its queue and continue.';
+  } else if (!selectedRegistrationHospital) {
+    registrationMessage.textContent = 'The selected facility could not be loaded.';
+  } else if (selectedRegistrationHospital.scheduleStatus === 'closed') {
+    registrationMessage.textContent = `This facility is closed. ${selectedRegistrationHospital.nextOpeningAt ? `Next opening: ${formatIndiaDateTime(selectedRegistrationHospital.nextOpeningAt)}.` : 'Check its working days and hours.'}`;
   } else if (!queueReady) {
     registrationMessage.textContent = queueLoadError
       ? `The selected queue could not be loaded: ${queueLoadError}`
       : 'Loading the selected queue…';
+  } else if (selectedRegistrationHospital.scheduleStatus === 'unconfigured') {
+    registrationMessage.textContent = 'Facility hours are not configured. Confirm it is open before registering; wait estimates need staff schedules.';
   } else if (registrationPending) {
     registrationMessage.textContent = 'Registering your token…';
   } else if (getRemainingTokens() === 0) {
@@ -261,23 +334,130 @@ function updateOverview() {
     registrationMessage.textContent = 'Queue ready. Complete the form to register.';
   }
   renderPatientTable();
+  renderDoctorList();
+}
+
+function syncHospitalScheduleForm() {
+  const activeHospital = getQueueHospital();
+  document.getElementById('openingTime').value = activeHospital?.openingTime || '';
+  document.getElementById('closingTime').value = activeHospital?.closingTime || '';
+  document.querySelectorAll('input[name="hospitalWorkingDay"]').forEach((input) => {
+    input.checked = (activeHospital?.workingDays || []).includes(Number(input.value));
+  });
+}
+
+function getHospitalAvailability(hospital) {
+  if (!hospital || hospital.scheduleStatus === 'unconfigured') {
+    return { hours: 'Hours not configured', status: 'unconfigured', doctors: 'Doctor schedule not configured' };
+  }
+  const workingDays = (hospital.workingDays || []).map((day) => weekdayNames[day]).join(', ');
+  const schedule = `${formatClockTime(hospital.openingTime)} – ${formatClockTime(hospital.closingTime)}`;
+  const nextOpening = hospital.nextOpeningAt ? ` · Next opening ${formatIndiaDateTime(hospital.nextOpeningAt)}` : '';
+  const doctors = Array.isArray(hospital.doctors) && hospital.doctors.length
+    ? `${hospital.doctors.filter((doctor) => doctor.available).length} of ${hospital.doctors.length} available`
+    : hospital.doctorStatus === 'available' ? 'Staff-reported available; doctor profiles not configured' : 'Doctor schedule not configured';
+  return {
+    hours: `${schedule} · ${hospital.isOpen ? 'OPEN' : 'CLOSED'} · ${workingDays}${nextOpening}`,
+    status: hospital.isOpen ? 'open' : 'closed',
+    doctors
+  };
+}
+
+function formatClockTime(value) {
+  if (typeof value !== 'string' || !/^[0-2][0-9]:[0-5][0-9]$/.test(value)) {
+    return 'Not set';
+  }
+  const [hour, minute] = value.split(':').map(Number);
+  const suffix = hour >= 12 ? 'PM' : 'AM';
+  const displayHour = hour % 12 || 12;
+  return `${displayHour}:${String(minute).padStart(2, '0')} ${suffix}`;
+}
+
+function updateCurrentDateTime() {
+  const now = new Date();
+  const dateParts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: queueTimeZone,
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric'
+  }).formatToParts(now);
+  const part = (type) => dateParts.find((item) => item.type === type).value;
+  document.getElementById('todayDate').textContent = `${part('day')}-${part('month')}-${part('year')} · ${new Intl.DateTimeFormat('en-IN', {
+    timeZone: queueTimeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true
+  }).format(now)}`;
+}
+
+function parseApiTimestamp(value) {
+  if (!value) {
+    return null;
+  }
+  const text = String(value);
+  const normalized = /(?:Z|[+-][0-9]{2}(?::?[0-9]{2})?)$/i.test(text)
+    ? text
+    : `${text.replace(' ', 'T')}Z`;
+  const date = new Date(normalized);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function formatIndiaDateTime(value, includeSeconds = false) {
+  const date = parseApiTimestamp(value);
+  if (!date) {
+    return 'Not available';
+  }
+  const dateParts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: queueTimeZone,
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric'
+  }).formatToParts(date);
+  const part = (type) => dateParts.find((item) => item.type === type).value;
+  const time = new Intl.DateTimeFormat('en-IN', {
+    timeZone: queueTimeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    ...(includeSeconds ? { second: '2-digit' } : {}),
+    hour12: true
+  }).format(date);
+  return `${part('day')}-${part('month')}-${part('year')} ${time}`;
 }
 
 function renderPatientTable() {
   const tableBody = document.getElementById('patientTableBody');
   if (!state.patients.length) {
-    tableBody.innerHTML = '<tr><td colspan="5" class="table-empty">No patients registered in this queue yet.</td></tr>';
+    tableBody.innerHTML = '<tr><td colspan="6" class="table-empty">No patients registered in this queue yet.</td></tr>';
     return;
   }
   tableBody.innerHTML = state.patients.map((patient) => {
     const status = patient.status;
-    return `<tr><td>${formatToken(patient.token)}</td><td>${escapeHtml(patient.name)}<br><span class="patient-status">Age ${escapeHtml(patient.age)} · ${escapeHtml(patient.gender)}</span></td><td>${escapeHtml(patient.department)}</td><td>${escapeHtml(patient.problem)}</td><td><span class="patient-status ${status.toLowerCase()}">${status}</span></td></tr>`;
+    const actions = status === 'Waiting'
+      ? `<button class="button button-danger" type="button" data-token-action="cancel" data-token-id="${escapeHtml(patient.tokenId)}">Cancel</button>`
+      : status === 'Serving'
+        ? `<button class="button button-secondary" type="button" data-token-action="complete" data-token-id="${escapeHtml(patient.tokenId)}">Complete</button>`
+        : '—';
+    const doctor = patient.doctorName ? `<br><span class="patient-status">Dr. ${escapeHtml(patient.doctorName)}</span>` : '';
+    return `<tr><td>${formatToken(patient.token)}</td><td>${escapeHtml(patient.name)}<br><span class="patient-status">Age ${escapeHtml(patient.age)} · ${escapeHtml(patient.gender)}</span></td><td>${escapeHtml(patient.department)}${doctor}</td><td>${escapeHtml(patient.problem)}</td><td><span class="patient-status ${status.toLowerCase()}">${escapeHtml(status)}</span></td><td>${actions}</td></tr>`;
   }).join('');
 }
 
 // Keep patient-entered text safe when it is placed into the admin table.
 function escapeHtml(value) {
   return String(value).replace(/[&<>'"]/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#039;', '"': '&quot;' }[character]));
+}
+
+function createRegistrationKey() {
+  if (window.crypto?.randomUUID) {
+    return window.crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  window.crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 async function handleRegistration(event) {
@@ -313,6 +493,14 @@ async function handleRegistration(event) {
     return;
   }
 
+  const selectedHospital = getQueueHospital(hospitalKey);
+  if (!selectedHospital || selectedHospital.scheduleStatus === 'closed') {
+    result.textContent = selectedHospital?.scheduleStatus === 'closed'
+      ? `This facility is closed. ${selectedHospital.nextOpeningAt ? `Next opening: ${formatIndiaDateTime(selectedHospital.nextOpeningAt)}.` : ''}`
+      : 'The selected facility could not be loaded.';
+    result.classList.remove('hidden');
+    return;
+  }
   if (!queueReady) {
     result.textContent = 'Queue data is unavailable. Please try again when the server is connected.';
     result.classList.remove('hidden');
@@ -333,6 +521,11 @@ async function handleRegistration(event) {
     department: formData.get('department'),
     hospitalKey
   };
+  const fingerprint = JSON.stringify(patientData);
+  if (!pendingRegistration || pendingRegistration.fingerprint !== fingerprint) {
+    pendingRegistration = { key: createRegistrationKey(), fingerprint };
+  }
+  patientData.registrationKey = pendingRegistration.key;
   registrationPending = true;
   submitButton.disabled = true;
 
@@ -354,27 +547,43 @@ async function handleRegistration(event) {
       problem: patientData.healthProblem,
       department: patientData.department,
       hospitalKey,
-      registeredAt: new Date().toISOString(),
-      status: 'Waiting'
+      registeredAt: registration.token.registeredAt,
+      status: registration.token.status,
+      doctorName: registration.token.doctor?.doctor_name || ''
     };
 
     if (!Number.isInteger(token) || token < 1) {
       throw new Error('The server returned an invalid token after registration.');
     }
 
-    state.patients.push(patient);
+    pendingRegistration = null;
     state.maxTokens = registration.maxTokens;
     state.registeredCount = registration.registeredCount;
-    state.waitingCount += 1;
+    state.currentToken = Number(registration.currentToken || 0);
+    state.servingToken = Number(registration.currentToken || 0);
+    state.waitingCount = Number.isInteger(Number(registration.waitingCount))
+      ? Number(registration.waitingCount)
+      : state.waitingCount + (registration.idempotent ? 0 : 1);
+    state.estimatedWaitMinutes = registration.token.estimatedWaitMinutes ?? null;
     updateOverview();
+    const estimatedWait = registration.token.estimatedWaitMinutes;
+    const doctor = registration.token.doctor;
+    const consultationTime = registration.token.estimatedConsultationStartAt;
     result.innerHTML = `
       <span class="success-message">Registration successful!</span>
       <span class="token-number">${escapeHtml(formatToken(token))}</span>
-      <p>Queue: ${escapeHtml(registration.token.hospitalName)} · Department: ${escapeHtml(patientData.department)}. Keep this token and hospital name to check your status.</p>
+      <p>Patient: ${escapeHtml(name)} · Queue: ${escapeHtml(registration.token.hospitalName)} · Department: ${escapeHtml(patientData.department)}.</p>
+      <p>Generated: ${escapeHtml(formatIndiaDateTime(registration.token.registeredAt, true))}</p>
+      <p>Currently serving: ${escapeHtml(formatToken(registration.currentToken))} · Patients ahead: ${escapeHtml(registration.token.peopleAhead ?? '--')}</p>
+      ${selectedHospital.scheduleStatus === 'unconfigured' ? '<p>Facility hours are not configured; please confirm it is open. Waiting estimates are unavailable until staff configure schedules.</p>' : ''}
+      <p>Doctor: ${doctor ? `Dr. ${escapeHtml(doctor.doctor_name)} · ${escapeHtml(doctor.specialization)}` : 'Doctor schedule not configured'}</p>
+      <p>Estimated wait: ${estimatedWait === null ? 'Not available until doctor schedules are configured.' : `about ${escapeHtml(estimatedWait)} min`}</p>
+      <p>Estimated consultation start: ${consultationTime ? escapeHtml(formatIndiaDateTime(consultationTime)) : 'Not available until doctor schedules are configured.'}</p>
     `;
     result.classList.remove('hidden');
     document.getElementById('statusHospital').value = hospitalKey;
     document.getElementById('statusToken').value = String(token);
+    lastStatusLookup = { hospitalKey, tokenNumber: token };
     form.reset();
     hospitalSelect.value = hospitalKey;
     updateRegistrationDepartments();
@@ -492,27 +701,50 @@ async function handleStatusLookup(event) {
   }
 
   tokenInput.setCustomValidity('');
-  result.textContent = 'Checking queue status...';
+  lastStatusLookup = { hospitalKey, tokenNumber };
+  await refreshTokenStatus(lastStatusLookup, true);
+}
+
+async function refreshTokenStatus({ hospitalKey, tokenNumber }, showLoading = false) {
+  const result = document.getElementById('statusResult');
+  if (showLoading) {
+    result.textContent = 'Checking queue status...';
+  }
 
   try {
     const data = await apiRequest(queueUrl(`/api/tokens/${encodeURIComponent(String(tokenNumber))}`, hospitalKey));
     const token = data.token;
     const peopleAhead = Number(data.peopleAhead);
-    const isServed = token.status.toLowerCase() === 'served';
+    const status = String(token.status).toLowerCase();
+    const isServed = status === 'served';
+    const isCancelled = status === 'cancelled';
+    const doctor = token.doctor || (token.doctor_name ? {
+      doctor_name: token.doctor_name,
+      specialization: token.doctor_specialization
+    } : null);
     result.innerHTML = `
       <div class="status-head">
         <h3>Token ${escapeHtml(formatToken(token.token_number))}</h3>
-        <span class="status-pill">${isServed ? 'Served' : 'Waiting'}</span>
+        <span class="status-pill ${escapeHtml(status)}">${escapeHtml(token.status)}</span>
       </div>
       <div class="status-grid">
         <div class="status-box"><span>Your token</span><strong>${escapeHtml(formatToken(token.token_number))}</strong></div>
         <div class="status-box"><span>Department</span><strong>${escapeHtml(token.department)}</strong></div>
       </div>
       <p class="status-summary">Hospital: ${escapeHtml(getQueueHospital(hospitalKey)?.name || 'Legacy / unassigned registrations')}</p>
-      <p class="status-summary">${isServed ? 'This token has already been served.' : `There ${peopleAhead === 1 ? 'is' : 'are'} ${peopleAhead} ${peopleAhead === 1 ? 'person' : 'people'} ahead of you.`}</p>
+      <p class="status-summary">Generated: ${escapeHtml(formatIndiaDateTime(token.registeredAt || token.created_at, true))}</p>
+      <p class="status-summary">Currently serving: ${escapeHtml(formatToken(data.currentlyServingToken))}</p>
+      <p class="status-summary">${isCancelled ? 'This token was cancelled.' : isServed ? 'This consultation is complete.' : `Patients ahead: ${Number.isFinite(peopleAhead) ? peopleAhead : '--'}.`}</p>
+      <p class="status-summary">Doctor: ${doctor ? `Dr. ${escapeHtml(doctor.doctor_name)} · ${escapeHtml(doctor.specialization || 'Specialization not listed')}` : 'Doctor schedule not configured.'}</p>
+      <p class="status-summary">${isCancelled || isServed ? '' : token.estimatedWaitMinutes === null ? 'Estimated wait unavailable until a doctor schedule is configured.' : `Estimated wait: ${escapeHtml(token.estimatedWaitMinutes)} min.`}</p>
+      <p class="status-summary">${token.estimatedConsultationStartAt ? `Estimated consultation start: ${escapeHtml(formatIndiaDateTime(token.estimatedConsultationStartAt))}.` : 'Estimated consultation time unavailable.'}</p>
+      <p class="status-summary">${token.estimatedConsultationEndAt ? `Estimated consultation end: ${escapeHtml(formatIndiaDateTime(token.estimatedConsultationEndAt))}.` : ''}</p>
     `;
   } catch (error) {
     result.textContent = error.message;
+    if (error.status === 404) {
+      lastStatusLookup = null;
+    }
   }
 }
 
@@ -524,7 +756,22 @@ function renderFacilities(listings = facilities) {
       const sources = (facility.sources || []).map((source) => `<a href="${escapeHtml(source.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(source.label)}</a>`).join(' · ');
       const scheduleLabel = category === 'Emergency Hospitals' ? 'Emergency availability' : 'Opening hours';
       const schedule = category === 'Emergency Hospitals' ? facility.availability : facility.hours;
-      return `<article class="facility-card"><span class="facility-demo-label">Sullia directory</span><h4>${escapeHtml(facility.name)}</h4><p><strong>Type</strong>${escapeHtml(facility.category)}</p><p><strong>Location</strong>${escapeHtml(facility.location || 'Not provided')}</p><p><strong>Contact</strong>${escapeHtml(facility.contact || 'Not provided')}</p><p><strong>${scheduleLabel}</strong>${escapeHtml(schedule || 'Not listed; call to confirm.')}</p>${sources ? `<p class="facility-sources"><strong>Source</strong><span>${sources}</span></p>` : ''}</article>`;
+      const hospitalKey = facilityQueueKeys.get(facility.name);
+      const hospital = queueHospitals.find((item) => item.key === hospitalKey);
+      const availability = hospital ? getHospitalAvailability(hospital) : null;
+      const doctorCards = hospital?.doctors?.length
+        ? hospital.doctors.map((doctor) => {
+            const days = (doctor.workingDays || []).map((day) => weekdayNames[day]).join(', ');
+            const nextAvailable = doctor.available
+              ? 'Available now'
+              : doctor.nextAvailableAt ? `Next scheduled time: ${formatIndiaDateTime(doctor.nextAvailableAt)}` : 'Next available time not configured';
+            return `<p><strong>Doctor</strong>Dr. ${escapeHtml(doctor.doctor_name)} · ${escapeHtml(doctor.specialization)} · ${escapeHtml(doctor.availabilityLabel)} · ${escapeHtml(formatClockTime(doctor.opening_time))}–${escapeHtml(formatClockTime(doctor.closing_time))} · ${escapeHtml(days)} · ${escapeHtml(nextAvailable)}</p>`;
+          }).join('')
+        : '<p><strong>Doctor availability</strong>Doctor schedule not configured; call the facility to confirm.</p>';
+      const statusBadge = availability
+        ? `<span class="facility-status ${availability.status}">${availability.status === 'open' ? 'OPEN' : availability.status === 'closed' ? 'CLOSED' : 'HOURS NOT CONFIGURED'}</span>`
+        : '';
+      return `<article class="facility-card"><span class="facility-demo-label">Sullia directory</span><h4>${escapeHtml(facility.name)}</h4>${statusBadge}<p><strong>Type</strong>${escapeHtml(facility.category)}</p><p><strong>Location</strong>${escapeHtml(facility.location || 'Not provided')}</p><p><strong>Contact</strong>${escapeHtml(facility.contact || 'Not provided')}</p><p><strong>${scheduleLabel}</strong>${escapeHtml(schedule || 'Not listed; call to confirm.')}</p>${availability ? `<p><strong>Current hours</strong>${escapeHtml(availability.hours)}</p><p><strong>Working days</strong>${escapeHtml((hospital.workingDays || []).map((day) => weekdayNames[day]).join(', ') || 'Not configured')}</p>${doctorCards}` : ''}${sources ? `<p class="facility-sources"><strong>Source</strong><span>${sources}</span></p>` : ''}</article>`;
     }).join('') : `<p class="facility-empty">${category === 'Emergency Hospitals' ? 'No emergency-designated hospital listing was included. For an emergency in India, call 112.' : category === 'Orthopedics' ? 'No dedicated pediatric orthopaedic clinic listing was verified.' : 'No listings available in this category.'}</p>`;
     const sectionId = category === 'Emergency Hospitals' ? 'facility-category-emergency' : `facility-category-${index}`;
     const categoryNote = category === 'Orthopedics' && categoryFacilities.length ? '<p class="facility-empty">No dedicated pediatric orthopaedic clinic listing was verified.</p>' : '';
@@ -532,39 +779,181 @@ function renderFacilities(listings = facilities) {
   }).join('');
 }
 
+async function refreshHospitalAvailability() {
+  const result = await apiRequest('/api/queue/hospitals');
+  if (!Array.isArray(result.hospitals)) {
+    throw new Error('The backend returned an invalid hospital availability list.');
+  }
+  const updatedHospitals = new Map(result.hospitals.map((hospital) => [hospital.key, hospital]));
+  queueHospitals = queueHospitals.map((hospital) => ({
+    ...hospital,
+    ...(updatedHospitals.get(hospital.key) || {})
+  }));
+  updateOverview();
+  renderFacilities();
+}
+
+function renderDoctorList() {
+  const list = document.getElementById('doctorList');
+  if (!list) {
+    return;
+  }
+  const hospital = getQueueHospital();
+  if (!hospital) {
+    list.innerHTML = '<p class="facility-empty">Select a hospital to manage its doctor schedules.</p>';
+    return;
+  }
+  if (!hospital.doctors?.length) {
+    list.innerHTML = '<p class="facility-empty">No doctor profiles are configured for this facility.</p>';
+    return;
+  }
+  list.innerHTML = hospital.doctors.map((doctor) => {
+    const days = (doctor.workingDays || []).map((day) => weekdayNames[day]).join(', ');
+    const nextAvailable = doctor.available
+      ? 'Available now'
+      : doctor.nextAvailableAt ? `Next scheduled time ${formatIndiaDateTime(doctor.nextAvailableAt)}` : 'Next available time not configured';
+    return `<article class="doctor-card"><div><strong>Dr. ${escapeHtml(doctor.doctor_name)} · ${escapeHtml(doctor.specialization)}</strong><span>${escapeHtml(doctor.availabilityLabel)} · ${escapeHtml(formatClockTime(doctor.opening_time))}–${escapeHtml(formatClockTime(doctor.closing_time))} · ${escapeHtml(days)} · ${escapeHtml(doctor.consultation_minutes)} min/consult · ${escapeHtml(nextAvailable)}</span></div><div class="doctor-card-actions"><button class="button button-secondary" type="button" data-doctor-action="edit" data-doctor-id="${escapeHtml(doctor.id)}">Edit</button><button class="button button-danger" type="button" data-doctor-action="remove" data-doctor-id="${escapeHtml(doctor.id)}">Remove</button></div></article>`;
+  }).join('');
+}
+
+function resetDoctorForm() {
+  const form = document.getElementById('doctorForm');
+  form.reset();
+  document.getElementById('doctorId').value = '';
+  document.querySelectorAll('input[name="doctorWorkingDay"]').forEach((input) => { input.checked = false; });
+  form.querySelector('button[type="submit"]').textContent = 'Save doctor';
+}
+
+function editDoctor(doctorId) {
+  const doctor = getQueueHospital()?.doctors?.find((item) => String(item.id) === String(doctorId));
+  if (!doctor) {
+    return;
+  }
+  document.getElementById('doctorId').value = doctor.id;
+  document.getElementById('doctorName').value = doctor.doctor_name;
+  document.getElementById('doctorSpecialization').value = doctor.specialization;
+  document.getElementById('doctorAvailability').value = doctor.availability_status;
+  document.getElementById('doctorDuration').value = doctor.consultation_minutes;
+  document.getElementById('doctorOpeningTime').value = doctor.opening_time;
+  document.getElementById('doctorClosingTime').value = doctor.closing_time;
+  document.querySelectorAll('input[name="doctorWorkingDay"]').forEach((input) => {
+    input.checked = (doctor.workingDays || []).includes(Number(input.value));
+  });
+  document.querySelector('#doctorForm button[type="submit"]').textContent = 'Update doctor';
+  document.getElementById('doctorName').focus();
+}
+
+async function saveDoctor(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const doctorId = document.getElementById('doctorId').value;
+  const workingDays = [...document.querySelectorAll('input[name="doctorWorkingDay"]:checked')]
+    .map((input) => Number(input.value));
+  if (!workingDays.length) {
+    document.getElementById('doctorMessage').textContent = 'Choose at least one working day.';
+    document.getElementById('doctorMessage').classList.add('error');
+    return;
+  }
+  const openingTime = document.getElementById('doctorOpeningTime').value;
+  const closingTime = document.getElementById('doctorClosingTime').value;
+  if (openingTime >= closingTime) {
+    document.getElementById('doctorMessage').textContent = 'Doctor closing time must be later than opening time.';
+    document.getElementById('doctorMessage').classList.add('error');
+    return;
+  }
+  const body = {
+    hospitalKey: activeQueueKey,
+    doctorName: document.getElementById('doctorName').value.trim(),
+    specialization: document.getElementById('doctorSpecialization').value.trim(),
+    availabilityStatus: document.getElementById('doctorAvailability').value,
+    openingTime,
+    closingTime,
+    workingDays,
+    consultationMinutes: Number(document.getElementById('doctorDuration').value)
+  };
+  const message = document.getElementById('doctorMessage');
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    await apiRequest(doctorId ? `/api/doctors/${encodeURIComponent(doctorId)}` : '/api/doctors', {
+      method: doctorId ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    await refreshHospitalAvailability();
+    resetDoctorForm();
+    message.textContent = doctorId ? 'Doctor schedule updated.' : 'Doctor schedule added.';
+    message.classList.remove('error');
+  } catch (error) {
+    message.textContent = error.message;
+    message.classList.add('error');
+  } finally {
+    button.disabled = activeQueueKey === LEGACY_QUEUE_KEY;
+  }
+}
+
+async function handleDoctorListClick(event) {
+  const button = event.target.closest('[data-doctor-action]');
+  if (!button) {
+    return;
+  }
+  const { doctorAction, doctorId } = button.dataset;
+  if (doctorAction === 'edit') {
+    editDoctor(doctorId);
+    return;
+  }
+  if (!window.confirm('Remove this doctor from the active schedule? Existing consultation records will be retained.')) {
+    return;
+  }
+  const message = document.getElementById('doctorMessage');
+  button.disabled = true;
+  try {
+    await apiRequest(queueUrl(`/api/doctors/${encodeURIComponent(doctorId)}`, activeQueueKey), { method: 'DELETE' });
+    await refreshHospitalAvailability();
+    message.textContent = 'Doctor schedule removed.';
+    message.classList.remove('error');
+  } catch (error) {
+    message.textContent = error.message;
+    message.classList.add('error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function updatePatientStatus(tokenId, status) {
+  const message = document.getElementById('adminMessage');
+  try {
+    await apiRequest(`/api/tokens/${encodeURIComponent(tokenId)}/status`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status })
+    });
+    await Promise.all([refreshQueue(activeQueueKey), refreshHospitalAvailability()]);
+    message.textContent = status === 'Served' ? 'Consultation marked complete.' : 'Token cancelled.';
+    message.classList.remove('error');
+  } catch (error) {
+    message.textContent = error.message;
+    message.classList.add('error');
+    throw error;
+  }
+}
+
 
 
 async function callNextPatient() {
-    const nextPatient = getWaitingPatients().sort((first, second) => first.token - second.token)[0];
-
     const message = document.getElementById('adminMessage');
-
-    if (!nextPatient) {
-        message.textContent = 'There are no waiting patients.';
-        message.classList.add('error');
-        return;
-    }
-
     try {
         document.getElementById('nextPatientButton').disabled = true;
-        await apiRequest(`/api/tokens/${nextPatient.tokenId}/status`, {
-          method: 'PUT',
+        const result = await apiRequest('/api/queue/next', {
+          method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ status: 'Served' })
+          body: JSON.stringify({ hospitalKey: activeQueueKey })
         });
-
-        await refreshQueue();
-
-        message.textContent =
-            `${formatToken(nextPatient.token)} is now being served.`;
-
+        await Promise.all([refreshQueue(activeQueueKey), refreshHospitalAvailability()]);
+        message.textContent = result.message;
         message.classList.remove('error');
-
     } catch (error) {
-        console.error('Next patient error:', error);
-
         message.textContent = error.message;
-
         message.classList.add('error');
     } finally {
         document.getElementById('nextPatientButton').disabled = false;
@@ -573,7 +962,7 @@ async function callNextPatient() {
 
 async function resetQueue() {
   const hospitalName = getQueueHospital()?.name || 'Legacy / unassigned registrations';
-  if (state.patients.length && !window.confirm(`Reset the ${hospitalName} queue and remove its patient records? Other hospital queues will not be changed.`)) {
+  if (state.patients.length && !window.confirm(`Reset the ${hospitalName} queue? Active tokens will be archived, while patient records, token history, doctor schedules, and facility hours are preserved. Other hospital queues will not be changed.`)) {
     return;
   }
 
@@ -582,8 +971,8 @@ async function resetQueue() {
   resetButton.disabled = true;
   try {
     await apiRequest(queueUrl('/api/queue', activeQueueKey), { method: 'DELETE' });
-    await refreshQueue(activeQueueKey);
-    message.textContent = `${hospitalName} queue reset successfully. The queue limit is back to 50.`;
+    await Promise.all([refreshQueue(activeQueueKey), refreshHospitalAvailability()]);
+    message.textContent = `${hospitalName} queue reset successfully. Patient records and token history were preserved, and the queue limit is back to 50.`;
     message.classList.remove('error');
   } catch (error) {
     console.error('Queue reset error:', error);
@@ -600,10 +989,18 @@ async function refreshQueue(hospitalKey = activeQueueKey) {
     return state;
   }
   state.currentToken = Number(queueResult.queue.current_token);
+  state.servingToken = Number(queueResult.queue.serving_token);
+  state.nextToken = queueResult.queue.next_token === null ? null : Number(queueResult.queue.next_token);
   state.maxTokens = Number(queueResult.queue.max_tokens);
   state.registeredCount = Number(queueResult.queue.registered_count);
   state.waitingCount = Number(queueResult.queue.waiting_count);
-  if (![state.currentToken, state.maxTokens, state.registeredCount, state.waitingCount].every(Number.isInteger)) {
+  state.completedCount = Number(queueResult.queue.completed_count);
+  state.cancelledCount = Number(queueResult.queue.cancelled_count);
+  const estimatedWaitMinutes = queueResult.queue.estimated_wait_minutes;
+  state.estimatedWaitMinutes = estimatedWaitMinutes === null || estimatedWaitMinutes === undefined
+    ? null
+    : Number.isFinite(Number(estimatedWaitMinutes)) ? Number(estimatedWaitMinutes) : null;
+  if (![state.currentToken, state.servingToken, state.maxTokens, state.registeredCount, state.waitingCount, state.completedCount, state.cancelledCount].every(Number.isInteger)) {
     throw new Error('The backend returned invalid queue settings.');
   }
   if (adminUser) {
@@ -614,7 +1011,7 @@ async function refreshQueue(hospitalKey = activeQueueKey) {
     state.patients = tokensResult.tokens.map((token) => {
       const tokenNumber = Number.parseInt(String(token.token_number).replace(/\D/g, ''), 10);
       const status = String(token.status || '');
-      if (!Number.isInteger(tokenNumber) || tokenNumber < 1 || !['waiting', 'served'].includes(status.toLowerCase())) {
+      if (!Number.isInteger(tokenNumber) || tokenNumber < 1 || !['waiting', 'serving', 'served', 'cancelled'].includes(status.toLowerCase())) {
         throw new Error(`The backend returned invalid queue data for token ${token.token_number}.`);
       }
 
@@ -631,6 +1028,7 @@ async function refreshQueue(hospitalKey = activeQueueKey) {
         hospitalKey: token.hospital_key || LEGACY_QUEUE_KEY,
         hospitalName: getQueueHospital(token.hospital_key || LEGACY_QUEUE_KEY)?.name || 'Legacy / unassigned registrations',
         registeredAt: token.created_at,
+        doctorName: token.doctor_name || '',
         status: status[0].toUpperCase() + status.slice(1).toLowerCase()
       };
     }).sort((first, second) => first.token - second.token);
@@ -697,6 +1095,8 @@ async function initializeQueue() {
       select.append(option);
     });
     adminSelect.value = LEGACY_QUEUE_KEY;
+    syncHospitalScheduleForm();
+    renderFacilities();
     await refreshQueue(LEGACY_QUEUE_KEY);
     message.textContent = '';
     message.classList.remove('error');
@@ -704,6 +1104,7 @@ async function initializeQueue() {
     console.error('Queue initialization error:', error);
     queueLoadError = error.message;
     queueHospitals = fallbackQueueHospitals;
+    renderFacilities();
     const registrationSelect = document.getElementById('registrationHospital');
     const statusSelect = document.getElementById('statusHospital');
     const adminSelect = document.getElementById('adminHospital');
@@ -756,9 +1157,14 @@ function updateRegistrationDepartments() {
 
 async function selectActiveQueue(hospitalKey) {
   const message = document.getElementById('adminMessage');
+  if (activeQueueKey !== hospitalKey) {
+    resetDoctorForm();
+    document.getElementById('doctorMessage').textContent = '';
+  }
   activeQueueKey = hospitalKey;
   queueReady = false;
   queueLoadError = '';
+  syncHospitalScheduleForm();
   updateOverview();
   try {
     await refreshQueue(hospitalKey);
@@ -834,17 +1240,91 @@ document.getElementById('limitForm').addEventListener('submit', async (event) =>
     message.classList.add('error');
   }
 });
+document.getElementById('availabilityForm').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const message = document.getElementById('availabilityMessage');
+  const submitButton = event.currentTarget.querySelector('button[type="submit"]');
+  if (activeQueueKey === LEGACY_QUEUE_KEY) {
+    message.textContent = 'Select a hospital queue before updating availability.';
+    return;
+  }
+  const openingTime = document.getElementById('openingTime').value;
+  const closingTime = document.getElementById('closingTime').value;
+  const workingDays = [...document.querySelectorAll('input[name="hospitalWorkingDay"]:checked')]
+    .map((input) => Number(input.value));
+  if (
+    Boolean(openingTime) !== Boolean(closingTime) ||
+    (openingTime && (openingTime >= closingTime || !workingDays.length)) ||
+    (!openingTime && workingDays.length)
+  ) {
+    message.textContent = 'Enter both valid hours and at least one working day, or clear all schedule fields.';
+    message.classList.add('error');
+    return;
+  }
+  submitButton.disabled = true;
+  message.textContent = 'Saving facility hours…';
+  try {
+    const result = await apiRequest('/api/queue/availability', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hospitalKey: activeQueueKey,
+        openingTime,
+        closingTime,
+        workingDays
+      })
+    });
+    await refreshHospitalAvailability();
+    await refreshQueue(activeQueueKey);
+    updateOverview();
+    message.textContent = 'Facility hours and working days updated.';
+    message.classList.remove('error');
+  } catch (error) {
+    message.textContent = error.message;
+    message.classList.add('error');
+  } finally {
+    submitButton.disabled = activeQueueKey === LEGACY_QUEUE_KEY;
+  }
+});
+document.getElementById('doctorForm').addEventListener('submit', saveDoctor);
+document.getElementById('doctorCancelEdit').addEventListener('click', () => {
+  resetDoctorForm();
+  const message = document.getElementById('doctorMessage');
+  message.textContent = 'Doctor form cleared.';
+  message.classList.remove('error');
+});
+document.getElementById('doctorList').addEventListener('click', handleDoctorListClick);
+document.getElementById('patientTableBody').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-token-action]');
+  if (!button) {
+    return;
+  }
+  if (button.dataset.tokenAction === 'cancel' && !window.confirm('Cancel this waiting token? This action cannot be undone.')) {
+    return;
+  }
+  button.disabled = true;
+  const status = button.dataset.tokenAction === 'complete' ? 'Served' : 'Cancelled';
+  updatePatientStatus(button.dataset.tokenId, status).catch((error) => {
+    console.error('Token status update failed:', error);
+    document.getElementById('adminMessage').textContent = error.message;
+    document.getElementById('adminMessage').classList.add('error');
+    button.disabled = false;
+  });
+});
 document.getElementById('maxTokenInput').addEventListener('input', (event) => event.target.setCustomValidity(''));
 document.getElementById('nextPatientButton').addEventListener('click', callNextPatient);
 document.getElementById('resetQueueButton').addEventListener('click', resetQueue);
 renderFacilities();
 updateSupportOtherField();
 updateRegistrationDepartments();
-document.getElementById('todayDate').textContent = new Intl.DateTimeFormat('en', { day: 'numeric', month: 'short', year: 'numeric' }).format(new Date());
+updateCurrentDateTime();
 updateOverview();
 initializeAdminAuth();
 initializeQueue();
 window.setInterval(() => {
+  if (document.hidden) {
+    return;
+  }
   refreshQueue(activeQueueKey).catch((error) => {
     console.error('Queue refresh error:', error);
     queueReady = false;
@@ -853,5 +1333,17 @@ window.setInterval(() => {
     const message = document.getElementById('adminMessage');
     message.textContent = 'Live queue updates are unavailable. Check the server connection.';
     message.classList.add('error');
+  });
+  if (document.querySelector('.active-view')?.id === 'status' && lastStatusLookup) {
+    refreshTokenStatus(lastStatusLookup);
+  }
+}, 5000);
+window.setInterval(updateCurrentDateTime, 1000);
+window.setInterval(() => {
+  if (document.hidden) {
+    return;
+  }
+  refreshHospitalAvailability().catch((error) => {
+    console.error('Hospital availability refresh error:', error);
   });
 }, 15000);

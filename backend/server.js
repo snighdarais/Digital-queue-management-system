@@ -1,7 +1,7 @@
 const app = require("./app");
 const { db, ready } = require("./database");
 
-const port = Number(process.env.PORT || 5000);
+const port = Number(process.env.PORT || 5051);
 const host = process.env.HOST || "127.0.0.1";
 
 if (!Number.isInteger(port) || port < 0 || port > 65535) {

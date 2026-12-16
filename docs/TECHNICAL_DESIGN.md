@@ -11,12 +11,12 @@ The project is a small, single-process web application:
 5. `backend/auth.js` exchanges staff credentials with Firebase Authentication, issues an HttpOnly session cookie, and requires the `admin: true` custom claim for protected operations.
 6. `database/database.sql` and `database/postgres.sql` define the SQLite and PostgreSQL schemas.
 
-The frontend and API share the same local origin when started using the documented command. The browser JavaScript calls API routes to load queue data and submit changes.
+The frontend and API share the same local origin when started using the documented command. When VS Code Live Server is used at port 5500, browser requests go to the local API at port 5051; development CORS is restricted to that loopback origin.
 
 ## Runtime configuration
 
 - Node.js 20.17 or later is documented as the supported runtime; the Dockerfile uses Node 22.
-- Default address: `http://127.0.0.1:5000`.
+- Default address: `http://127.0.0.1:5051`.
 - `HOST` changes the bind host; `PORT` changes the listening port.
 - `QUEUE_DB_PATH` changes the SQLite database file path. If omitted, the file is `database/queue_management.db`.
 - `DATABASE_URL` selects PostgreSQL. Hosted mode requires `DATABASE_URL`, `FIREBASE_PROJECT_ID`, `FIREBASE_WEB_API_KEY`, and `PUBLIC_ORIGIN`; inject database and Firebase API key values from Secret Manager.
@@ -55,7 +55,7 @@ All API routes are under `/api`. Queue routes without a `hospitalKey` use the le
 | `GET /api/tokens?hospitalKey=...` | List tokens and patient details for one queue. Admin claim required. |
 | `GET /api/tokens/:tokenNumber?hospitalKey=...` | Public token status lookup; does not return the patient's name or contact details. |
 | `PUT /api/tokens/:id/status` | Set a token status to `Waiting` or `Served`. Admin claim required. |
-| `DELETE /api/queue?hospitalKey=...` | Permanently remove patient and token records for one queue and reset its limit. Admin claim required. |
+| `DELETE /api/queue?hospitalKey=...` | Archive active tokens for one queue and reset its limit while preserving patient/token history and schedules. Admin claim required. |
 | `POST /api/support` | Validate and save a support request. |
 | `GET /api/support` | Return the latest support requests to authorized administrators. |
 | `POST /api/emergency` | Admin-only data endpoint; it does not dispatch help and is not used by the public Emergency page. |

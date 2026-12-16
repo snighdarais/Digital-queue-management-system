@@ -1,7 +1,7 @@
 ---
 name: digital-queue-feature-integration
 description: 'Use when integrating lecturer-requested features into this existing Digital Queue Management System website. Preserve the current implementation, design, and project structure; inspect existing code, resolve conflicts carefully, and validate each feature.'
-argument-hint: 'Paste the supplied feature code and describe its expected behavior.'
+argument-hint: 'Describe the feature and its expected behavior.'
 ---
 
 # Digital Queue Feature Integration
@@ -11,7 +11,7 @@ Use this workflow when the user asks to add or adapt feature code for the existi
 
 ## Procedure
 
-1. **Wait for the feature code.** If the user has not provided the code for the feature, make no application-file changes. Briefly ask them to send the code, then wait. Do not implement from a feature description alone or guess what the supplied code should do.
+1. **Understand the requested behavior.** Treat the user's feature description as the source of requirements. If important behavior is ambiguous, ask a focused clarifying question; otherwise inspect the existing implementation and design the smallest compatible change. Do not require pre-written feature code.
 
 2. **Inspect the existing implementation first.** Once feature input is available, identify the relevant existing page, styles, scripts, and any connected backend or database code. Read the nearby code and call sites to understand how the current behavior works. Start with the named or currently edited file; do not map unrelated parts of the repository.
 
